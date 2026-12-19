@@ -1,0 +1,67 @@
+# BatEye
+
+BatEye is a portable Windows tray app that shows battery levels for your laptop and supported peripherals in one panel. The tray capsule changes color with the lowest current battery level, so you can spot a device that needs charging without opening the app.
+
+## Build and run
+
+On 64-bit Windows 10 or 11, open PowerShell in the project folder and run:
+
+```powershell
+.\Build.cmd
+if ($LASTEXITCODE -eq 0) { .\bin\BatEye.exe }
+```
+
+The build uses the .NET Framework C# compiler and Windows Runtime metadata included with Windows. BatEye runs without installation or administrator privileges. To run an existing build, double-click `bin\BatEye.exe` in File Explorer.
+
+Click the capsule in the Windows notification area to open the panel. If it’s tucked under the taskbar’s up arrow, you can drag it into the notification area. Press **Esc** to hide the panel. Right-click the capsule and choose **Exit** before rebuilding the tray app.
+
+To try the interface with sample data, run:
+
+```powershell
+.\Preview.cmd
+```
+
+The preview can run alongside the tray app. Close the preview window before rebuilding it.
+
+## Supported devices
+
+| Device | What BatEye shows |
+| --- | --- |
+| Laptop battery | The battery percentage reported by Windows |
+| Bluetooth peripherals | Battery percentages that Windows exposes for connected devices, or that paired, connected Bluetooth LE devices report through the standard Battery Service |
+| Kreo Chimera V2 | Battery level over the 2.4 GHz USB receiver (`3554:F512`). Hover over the card for the active DPI and polling rate |
+| OnePlus Nord Buds 3r | Separate left and right levels when the earbuds report them, with the Windows battery level shown until the first individual reading |
+| Kreo Surge Ultra | Battery level in USB and Bluetooth modes. Keep Windows Bluetooth enabled in both modes so BatEye can read the controller’s companion connection |
+
+The Chimera V2 reports voltage. BatEye uses the model’s calibration to convert it to a percentage. The Kreo desktop app smooths its readings over time, so the two displays can temporarily differ. The Surge Ultra reports battery in steps of 25%, 50%, 75%, and 100%. It may buzz when the companion connection opens.
+
+## Tray colors and alerts
+
+| Lowest current reading | Capsule |
+| --- | --- |
+| 50% or above | Blue |
+| 30–49% | Yellow |
+| Below 30% | Red |
+| No current readings | Gray |
+
+A current reading below 30% also adds a red button to the Windows taskbar. Click it to open the panel. The button disappears when no current reading is below 30%.
+
+BatEye scans every 60 seconds while it’s running and checks newly connected supported devices sooner. If a device temporarily misses a read, its card keeps the last known value and animates the bar while waiting for a fresh reading. Last known values are excluded from alerts. A dash means a level has yet to be reported.
+
+## Project structure
+
+- [Program.cs](Program.cs) contains the WinForms tray app, battery panel, and polling schedule.
+- [Devices.cs](Devices.cs) discovers devices and reads battery data through Windows APIs and the Chimera V2 USB receiver.
+- [NordBudsBattery.cs](NordBudsBattery.cs) reads individual earbud levels.
+- [SurgeUltra.cs](SurgeUltra.cs) and [SurgeBatteryLink.cs](SurgeBatteryLink.cs) handle controller detection and the Bluetooth companion connection.
+
+### Inspect a battery scan
+
+Run a one-time scan from PowerShell to see the device names, connections, levels, and statuses that BatEye detects:
+
+```powershell
+$scan = Join-Path $env:TEMP ('BatEyeScan-' + [guid]::NewGuid() + '.txt')
+$exe = (Resolve-Path -LiteralPath '.\bin\BatEye.exe').Path
+Start-Process -FilePath $exe -ArgumentList '--scan' -RedirectStandardOutput $scan -Wait -ErrorAction Stop
+Get-Content -LiteralPath $scan
+```

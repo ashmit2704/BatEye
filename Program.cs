@@ -1,0 +1,1634 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using Microsoft.Win32.SafeHandles;
+using Windows.Devices.Bluetooth;
+using DeviceInformation = Windows.Devices.Enumeration.DeviceInformation;
+using DeviceInformationKind = Windows.Devices.Enumeration.DeviceInformationKind;
+using DeviceWatcher = Windows.Devices.Enumeration.DeviceWatcher;
+using DeviceWatcherStatus = Windows.Devices.Enumeration.DeviceWatcherStatus;
+
+[assembly: System.Reflection.AssemblyTitle("BatEye")]
+[assembly: System.Reflection.AssemblyProduct("BatEye")]
+[assembly: System.Reflection.AssemblyDescription("Windows device battery monitor")]
+
+internal static class Program
+{
+    internal const string AppName = "BatEye";
+
+    [STAThread]
+    private static void Main(string[] args)
+    {
+        if (args.Contains("--preview"))
+        {
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            using (var panel = new BatteryPanel(preview: true))
+            {
+                panel.UpdateRows(new List<Reading>
+                {
+                    new Reading { Id = DeviceReader.KreoId, Name = "Kreo Chimera V2", Connection = "2.4 GHz dongle", Percent = 82 },
+                    new Reading { Id = "earbuds", Name = "OnePlus Nord Buds 3r", Connection = "Bluetooth",
+                        Earbuds = new EarbudBattery(40, 73, false, false) },
+                    new Reading { Id = "laptop", Name = "Laptop battery", Connection = "System", Percent = 68 }
+                });
+                panel.Present(Cursor.Position);
+                Application.Run(panel);
+            }
+            return;
+        }
+        if (args.Contains("--dpi"))
+        {
+            Console.WriteLine(FormatDpi(DeviceReader.ReadKreoDpi()));
+            return;
+        }
+        if (args.Contains("--scan"))
+        {
+            var rows = Task.Run(() => new DeviceReader().Read(true)).GetAwaiter().GetResult();
+            foreach (var row in rows.SelectMany(row => row.DisplayRows()))
+                Console.WriteLine("{0} | {1} | {2} | {3}", row.Name, row.Connection,
+                    row.Percent.HasValue ? row.Percent.Value + "%" : "—", row.Status);
+            return;
+        }
+        bool first;
+        using (var instance = new Mutex(true, @"Local\PeripheralBatteryTray", out first))
+        {
+            if (!first) return;
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            Application.Run(new TrayApp());
+        }
+    }
+
+    internal static string FormatDpi(Tuple<int, int> dpi)
+    {
+        if (dpi == null) return "DPI unavailable";
+        if (dpi.Item1 == dpi.Item2) return string.Format("{0:N0} DPI", dpi.Item1);
+        return string.Format("{0:N0} X · {1:N0} Y DPI", dpi.Item1, dpi.Item2);
+    }
+}
+
+internal sealed class TrayApp : ApplicationContext
+{
+    private const int PollMilliseconds = 60000;
+    private const int ConnectDebounceMilliseconds = 120;
+    private readonly NotifyIcon tray;
+    private readonly Dictionary<BatteryBand, Icon> icons = new Dictionary<BatteryBand, Icon>();
+    private readonly CriticalBatteryWindow criticalWindow;
+    private readonly BatteryPanel panel;
+    private readonly ContextMenuStrip menu;
+    private readonly System.Windows.Forms.Timer timer;
+    private readonly System.Windows.Forms.Timer connectionTimer;
+    private readonly List<DeviceWatcher> watchers = new List<DeviceWatcher>();
+    private readonly DeviceReader reader = new DeviceReader();
+    private SurgeBatteryLink surgeBattery;
+    private bool busy, discoveryBusy, batteryPending, suspended, exiting;
+    private int topologyVersion;
+    private long nextScan;
+    private BatteryBand band;
+    private List<Reading> displayed = new List<Reading>();
+
+    internal TrayApp()
+    {
+        panel = new BatteryPanel();
+        // Keep a live window handle for Power/Device broadcasts and the UI synchronization context.
+        var handle = panel.Handle;
+        panel.HardwareChanged += OnHardwareChanged;
+        panel.Suspending += OnSuspend;
+        panel.Resumed += OnResume;
+        foreach (BatteryBand state in Enum.GetValues(typeof(BatteryBand)))
+            icons.Add(state, BatteryCapsule.CreateIcon(state, Math.Max(16, SystemInformation.SmallIconSize.Width)));
+        criticalWindow = new CriticalBatteryWindow(ShowPanel);
+        menu = new ContextMenuStrip { Renderer = new TrayMenuRenderer(), ForeColor = BatteryPanel.TextColor,
+            ShowImageMargin = false, Font = new Font("Segoe UI", 9F) };
+        menu.Items.Add("Open " + Program.AppName, null, (sender, args) => ShowPanel());
+        menu.Items.Add("Exit", null, (sender, args) => ExitThread());
+        tray = new NotifyIcon { Icon = icons[BatteryBand.Unknown], Text = Program.AppName, ContextMenuStrip = menu, Visible = true };
+        tray.MouseClick += (sender, args) => { if (args.Button == MouseButtons.Left) ShowPanel(); };
+        timer = new System.Windows.Forms.Timer();
+        timer.Tick += (sender, args) => Refresh();
+        connectionTimer = new System.Windows.Forms.Timer { Interval = ConnectDebounceMilliseconds };
+        connectionTimer.Tick += (sender, args) => RefreshConnections();
+        Watch(BluetoothDevice.GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus.Connected));
+        Watch(BluetoothLEDevice.GetDeviceSelectorFromConnectionStatus(BluetoothConnectionStatus.Connected), true);
+        Schedule(250);
+    }
+
+    private void OnSuspend()
+    {
+        suspended = true;
+        topologyVersion++;
+        timer.Stop();
+        connectionTimer.Stop();
+        if (surgeBattery != null) surgeBattery.Close();
+        surgeBattery = null;
+    }
+
+    private void OnResume()
+    {
+        if (!suspended || exiting) return;
+        suspended = false;
+        if (busy) batteryPending = true;
+        else Schedule(200);
+    }
+
+    private void Watch(string selector, bool lowEnergy = false)
+    {
+        try
+        {
+            var connectedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            Action<string, bool> notify = (id, isConnected) =>
+            {
+                if (lowEnergy && SurgeUltra.IsCompanionEndpoint(id)) return;
+                bool changed;
+                lock (connectedIds) changed = isConnected ? connectedIds.Add(id) : connectedIds.Remove(id);
+                if (changed) PostHardwareChange();
+            };
+            var watcher = DeviceInformation.CreateWatcher(selector, new[] { DeviceReader.AepConnected },
+                DeviceInformationKind.AssociationEndpoint);
+            watcher.Added += (sender, info) =>
+            {
+                object connected;
+                if (info.Properties.TryGetValue(DeviceReader.AepConnected, out connected) && connected is bool)
+                    notify(info.Id, (bool)connected);
+            };
+            watcher.Updated += (sender, info) =>
+            {
+                object connected;
+                if (info.Properties.TryGetValue(DeviceReader.AepConnected, out connected) && connected is bool)
+                    notify(info.Id, (bool)connected);
+            };
+            watcher.Removed += (sender, info) => notify(info.Id, false);
+            watcher.Start();
+            watchers.Add(watcher);
+        }
+        catch (System.Runtime.InteropServices.COMException) { }
+        catch (UnauthorizedAccessException) { }
+        catch (Exception error)
+        {
+            if (error.HResult != unchecked((int)0x80070490)) throw;
+        }
+    }
+
+    private void PostHardwareChange()
+    {
+        try { panel.BeginInvoke((Action)OnHardwareChanged); }
+        catch (InvalidOperationException) { } // The window is closing.
+    }
+
+    private void OnHardwareChanged()
+    {
+        if (exiting || suspended) return;
+        topologyVersion++;
+        if (!discoveryBusy && !connectionTimer.Enabled) connectionTimer.Start();
+    }
+
+    private async void RefreshConnections()
+    {
+        connectionTimer.Stop();
+        if (exiting || suspended || discoveryBusy) return;
+        int version = topologyVersion;
+        discoveryBusy = true;
+        try
+        {
+            var snapshot = await Task.Run(() => reader.Discover());
+            if (exiting || version != topologyVersion) return;
+            var merged = MergeConnections(snapshot, displayed);
+            bool added = merged.Any(row => !displayed.Any(old => SameConnection(old, row)));
+            bool changed = added || merged.Count != displayed.Count
+                || !merged.Select(row => row.Name).SequenceEqual(displayed.Select(row => row.Name));
+            if (changed)
+            {
+                version = ++topologyVersion;
+                Publish(merged);
+            }
+            if (added)
+            {
+                if (busy) batteryPending = true;
+                else if (nextScan - Stopwatch.GetTimestamp() > Stopwatch.Frequency / 5) Schedule(200);
+            }
+        }
+        catch (Exception error) { Debug.WriteLine(error); }
+        finally
+        {
+            discoveryBusy = false;
+            if (!exiting && !suspended && version != topologyVersion && !connectionTimer.Enabled) connectionTimer.Start();
+        }
+    }
+
+    internal static List<Reading> MergeConnections(Connections snapshot, List<Reading> current)
+    {
+        foreach (var old in current)
+        {
+            Reading row;
+            if (snapshot.Rows.TryGetValue(old.Id, out row))
+            {
+                row.Percent = old.Percent;
+                row.Charging = old.Charging;
+                row.LastKnown = old.LastKnown || old.Connection != row.Connection;
+                row.Status = old.Status;
+                row.Earbuds = old.Earbuds;
+                row.EarbudsLastKnown = old.EarbudsLastKnown || old.Connection != row.Connection;
+            }
+            else if ((old.Connection == "Bluetooth" && snapshot.Classic == null)
+                || (old.Connection == "Bluetooth LE" && snapshot.LowEnergy == null)
+                || ((old.Connection == "USB" || old.Connection == "2.4 GHz dongle") && snapshot.HidPaths == null))
+                snapshot.Rows[old.Id] = old;
+        }
+        return snapshot.SortedRows();
+    }
+
+    private static bool SameConnection(Reading left, Reading right)
+    {
+        return string.Equals(left.Id, right.Id, StringComparison.OrdinalIgnoreCase) && left.Connection == right.Connection;
+    }
+
+    private void Publish(List<Reading> rows)
+    {
+        UpdateSurgeBattery(rows);
+        displayed = rows;
+        panel.UpdateRows(rows);
+        UpdateIndicator(rows);
+    }
+
+    private void UpdateSurgeBattery(List<Reading> rows)
+    {
+        var controller = rows.FirstOrDefault(row => row.Name == SurgeUltra.DeviceName &&
+            SurgeUltra.ClassicId(row.Id) != null);
+        if (surgeBattery != null && controller != null && surgeBattery.Id == controller.Id &&
+            (!surgeBattery.Unavailable || displayed.Any(row => SameConnection(row, controller)))) return;
+        if (surgeBattery != null) surgeBattery.Close();
+        surgeBattery = controller == null ? null : new SurgeBatteryLink(controller.Id);
+        if (surgeBattery == null) return;
+        if (busy) batteryPending = true;
+        else Schedule(200);
+    }
+
+    private void ShowPanel()
+    {
+        if (panel.Visible) { panel.Activate(); return; }
+        panel.Present(Cursor.Position);
+    }
+
+    private async void Refresh()
+    {
+        if (exiting || suspended || busy) return;
+        var elapsed = Stopwatch.StartNew();
+        int version = topologyVersion;
+        timer.Stop();
+        busy = true;
+        panel.SetBusy(true);
+        try
+        {
+            var link = surgeBattery;
+            var rows = await Task.Run(() => reader.Read(false, link));
+            if (!exiting && version == topologyVersion) Publish(rows);
+        }
+        catch (Exception error)
+        {
+            Debug.WriteLine(error);
+        }
+        finally
+        {
+            busy = false;
+            if (!exiting)
+            {
+                panel.SetBusy(false);
+                int remaining = (int)Math.Max(1, PollMilliseconds - elapsed.ElapsedMilliseconds);
+                if (!suspended) Schedule(batteryPending ? Math.Min(remaining, 200) : remaining);
+                batteryPending = false;
+            }
+        }
+    }
+
+    private void UpdateIndicator(IEnumerable<Reading> devices)
+    {
+        Reading lowest = BatteryCapsule.Lowest(devices);
+        BatteryBand updated = BatteryCapsule.Band(lowest);
+        tray.Text = lowest == null ? Program.AppName
+            : ShortTooltip(Program.AppName + " · " + lowest.Percent + "% · " + lowest.Name);
+        if (updated == BatteryBand.Critical)
+        {
+            criticalWindow.Text = Program.AppName + " · " + lowest.Name + " " + lowest.Percent + "%";
+            if (band != updated) criticalWindow.ShowMinimized();
+        }
+        else if (band == BatteryBand.Critical)
+            criticalWindow.Hide();
+
+        if (band != updated) tray.Icon = icons[updated];
+        band = updated;
+    }
+
+    private static string ShortTooltip(string text)
+    {
+        if (text.Length <= 63) return text;
+        int length = char.IsHighSurrogate(text[62]) ? 62 : 63;
+        return text.Substring(0, length);
+    }
+
+    private void Schedule(int milliseconds)
+    {
+        timer.Stop();
+        nextScan = Stopwatch.GetTimestamp() + Stopwatch.Frequency * milliseconds / 1000;
+        timer.Interval = milliseconds;
+        timer.Start();
+    }
+
+    protected override void ExitThreadCore()
+    {
+        exiting = true;
+        if (surgeBattery != null) surgeBattery.Close();
+        foreach (var watcher in watchers)
+            if (watcher.Status == DeviceWatcherStatus.Started || watcher.Status == DeviceWatcherStatus.EnumerationCompleted)
+                watcher.Stop();
+        timer.Dispose();
+        connectionTimer.Dispose();
+        tray.Visible = false;
+        tray.Dispose();
+        criticalWindow.Dispose();
+        panel.Dispose();
+        menu.Dispose();
+        foreach (Icon icon in icons.Values) icon.Dispose();
+        base.ExitThreadCore();
+    }
+
+    private sealed class TrayMenuRenderer : ToolStripProfessionalRenderer
+    {
+        internal TrayMenuRenderer() : base(new DarkColors()) { RoundedEdges = false; }
+    }
+
+    private sealed class DarkColors : ProfessionalColorTable
+    {
+        public override Color ToolStripDropDownBackground { get { return BatteryPanel.Background; } }
+        public override Color MenuItemSelected { get { return BatteryPanel.Card; } }
+        public override Color MenuItemBorder { get { return BatteryPanel.Line; } }
+        public override Color MenuBorder { get { return BatteryPanel.Line; } }
+        public override Color ImageMarginGradientBegin { get { return BatteryPanel.Background; } }
+        public override Color ImageMarginGradientMiddle { get { return BatteryPanel.Background; } }
+        public override Color ImageMarginGradientEnd { get { return BatteryPanel.Background; } }
+    }
+}
+
+internal enum BatteryBand { Unknown, Normal, Warning, Critical }
+
+internal static class BatteryCapsule
+{
+    internal static Reading Lowest(IEnumerable<Reading> devices)
+    {
+        Reading lowest = null;
+        foreach (Reading device in devices)
+            if (device.Percent.HasValue && !device.LastKnown && (lowest == null || device.Percent < lowest.Percent))
+                lowest = device;
+        return lowest;
+    }
+
+    internal static BatteryBand Band(Reading device)
+    {
+        if (device == null) return BatteryBand.Unknown;
+        if (device.Percent < 30) return BatteryBand.Critical;
+        if (device.Percent < 50) return BatteryBand.Warning;
+        return BatteryBand.Normal;
+    }
+
+    internal static Icon CreateIcon(BatteryBand band, int size)
+    {
+        Color color;
+        switch (band)
+        {
+            case BatteryBand.Critical: color = Color.FromArgb(255, 96, 108); break;
+            case BatteryBand.Warning: color = Color.FromArgb(255, 209, 84); break;
+            case BatteryBand.Normal: color = BatteryPanel.Accent; break;
+            default: color = Color.FromArgb(148, 151, 166); break;
+        }
+        using (var bitmap = new Bitmap(size, size))
+        using (var graphics = Graphics.FromImage(bitmap))
+        using (var capsule = new GraphicsPath())
+        using (var fill = new SolidBrush(color))
+        using (var edge = new Pen(Color.FromArgb(70, 15, 15, 20), 0.75F))
+        {
+            graphics.ScaleTransform(size / 16F, size / 16F);
+            graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            capsule.AddArc(1, 4.5F, 7, 7, 90, 180);
+            capsule.AddArc(8, 4.5F, 7, 7, 270, 180);
+            capsule.CloseFigure();
+            graphics.FillPath(fill, capsule);
+            graphics.DrawPath(edge, capsule);
+            IntPtr handle = bitmap.GetHicon();
+            try { using (var borrowed = Icon.FromHandle(handle)) return (Icon)borrowed.Clone(); }
+            finally { DestroyIcon(handle); }
+        }
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool DestroyIcon(IntPtr iconHandle);
+}
+
+internal sealed class CriticalBatteryWindow : Form
+{
+    private const int RestoreCommand = 0xf120;
+    private readonly Icon capsule;
+    private readonly Action openPanel;
+    private bool tracking, redirectPending;
+
+    internal CriticalBatteryWindow(Action openPanel)
+    {
+        this.openPanel = openPanel;
+        capsule = BatteryCapsule.CreateIcon(BatteryBand.Critical, Math.Max(32, SystemInformation.IconSize.Width));
+        Icon = capsule;
+        Text = Program.AppName;
+        ShowInTaskbar = true;
+        WindowState = FormWindowState.Minimized;
+        Size = new Size(320, 120);
+        BackColor = BatteryPanel.Background;
+    }
+
+    protected override bool ShowWithoutActivation { get { return true; } }
+
+    internal void ShowMinimized()
+    {
+        if (Visible) return;
+        WindowState = FormWindowState.Minimized;
+        Show();
+        ShowWindow(Handle, 7); // SW_SHOWMINNOACTIVE
+        tracking = true;
+    }
+
+    protected override void WndProc(ref Message message)
+    {
+        if (tracking && message.Msg == 0x0112 && (message.WParam.ToInt64() & 0xfff0) == RestoreCommand)
+        {
+            QueuePanel();
+            return;
+        }
+        base.WndProc(ref message);
+    }
+
+    protected override void OnResize(EventArgs args)
+    {
+        base.OnResize(args);
+        if (tracking && Visible && WindowState != FormWindowState.Minimized) QueuePanel();
+    }
+
+    private void QueuePanel()
+    {
+        if (redirectPending) return;
+        redirectPending = true;
+        BeginInvoke((Action)(() =>
+        {
+            redirectPending = false;
+            if (!Visible) return;
+            if (WindowState != FormWindowState.Minimized) ShowWindow(Handle, 7);
+            openPanel();
+        }));
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs args)
+    {
+        base.OnFormClosing(args);
+        if (args.CloseReason != CloseReason.UserClosing) return;
+        args.Cancel = true;
+        Hide();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        base.Dispose(disposing);
+        if (disposing && capsule != null) capsule.Dispose();
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr handle, int command);
+}
+
+internal sealed class BatteryPanel : Form
+{
+    internal static readonly Color Background = Color.FromArgb(12, 12, 14);
+    internal static readonly Color Card = Color.FromArgb(22, 22, 26);
+    internal static readonly Color Line = Color.FromArgb(45, 45, 53);
+    internal static readonly Color TextColor = Color.FromArgb(243, 243, 247);
+    internal static readonly Color Accent = Color.FromArgb(125, 177, 255);
+    private static readonly Color Muted = Color.FromArgb(159, 159, 173);
+    private static readonly Color[] DeviceColors = {
+        Accent, Color.FromArgb(200, 157, 255), Color.FromArgb(235, 161, 111),
+        Color.FromArgb(109, 216, 187), Color.FromArgb(241, 151, 191),
+        Color.FromArgb(222, 201, 110), Color.FromArgb(111, 205, 241),
+        Color.FromArgb(248, 139, 143), Color.FromArgb(170, 208, 128)
+    };
+    private readonly Label title, footer;
+    private readonly Button close, previousPage, nextPage;
+    private readonly Panel cards;
+    private readonly System.Windows.Forms.Timer glowTimer;
+    private readonly Stopwatch glowClock = new Stopwatch();
+    private bool animationFramesRunning, fillOnFirstRows;
+    private long openingFillStarted;
+    private const int OpeningFillMilliseconds = 440;
+    private int displayRefreshRate = 60;
+    private readonly bool preview;
+    private List<Reading> rows = new List<Reading>();
+    private bool busy;
+    private float scale = 1;
+    private float fontScale;
+    private Font titleFont, controlFont;
+    private Rectangle workArea;
+    private Screen screen;
+    private IntPtr deviceNotifications;
+    private int page, pageSize = 5;
+    private const int MarginSize = 20, RowHeight = 62, Gap = 8;
+    internal event Action HardwareChanged;
+    internal event Action Suspending;
+    internal event Action Resumed;
+
+    internal BatteryPanel(bool preview = false)
+    {
+        this.preview = preview;
+        AutoScaleMode = AutoScaleMode.None;
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = preview;
+        StartPosition = FormStartPosition.Manual;
+        TopMost = !preview;
+        BackColor = Background;
+        ForeColor = TextColor;
+        Text = preview ? Program.AppName + " Preview" : Program.AppName;
+        KeyPreview = true;
+        DoubleBuffered = true;
+        title = new Label { Text = Text,
+            ForeColor = TextColor, TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true };
+        footer = new Label { ForeColor = Muted, TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true };
+        close = new CloseButton();
+        close.Click += (sender, args) => Dismiss();
+        previousPage = MakeButton("‹", () => ChangePage(-1));
+        nextPage = MakeButton("›", () => ChangePage(1));
+        previousPage.AccessibleName = "Previous devices";
+        nextPage.AccessibleName = "More devices";
+        cards = new Panel();
+        Controls.AddRange(new Control[] { title, close, cards, footer, previousPage, nextPage });
+        KeyDown += (sender, args) => { if (args.KeyCode == Keys.Escape) Dismiss(); };
+        if (!preview) Deactivate += (sender, args) => Hide();
+        MouseWheel += (sender, args) => { if (args.Delta != 0) ChangePage(args.Delta < 0 ? 1 : -1); };
+        glowTimer = new System.Windows.Forms.Timer { Interval = 40 };
+        glowTimer.Tick += (sender, args) =>
+        {
+            long frame = glowClock.ElapsedMilliseconds;
+            foreach (Control control in cards.Controls)
+            {
+                var card = control as BatteryCard;
+                if (card != null) card.UpdateGlow(frame);
+            }
+        };
+        VisibleChanged += OnGlowVisibilityChanged;
+    }
+
+    private void Dismiss()
+    {
+        if (preview) Close();
+        else Hide();
+    }
+
+    private static Button MakeButton(string label, Action action)
+    {
+        var control = new Button { Text = label, ForeColor = TextColor, BackColor = Card, FlatStyle = FlatStyle.Flat,
+            UseVisualStyleBackColor = false, Margin = Padding.Empty };
+        control.FlatAppearance.BorderColor = Line;
+        control.FlatAppearance.MouseOverBackColor = Line;
+        control.Click += (sender, args) => action();
+        return control;
+    }
+
+    internal void Present(Point anchor)
+    {
+        screen = Screen.FromPoint(anchor);
+        workArea = screen.WorkingArea;
+        scale = MonitorScale(anchor);
+        displayRefreshRate = MonitorRefreshRate(screen.DeviceName);
+        Arrange();
+        fillOnFirstRows = rows.Count == 0;
+        if (!fillOnFirstRows) StartOpeningFill();
+        Show();
+        AnimateFrames();
+        Activate();
+    }
+
+    internal void SetBusy(bool value)
+    {
+        if (busy == value) return;
+        busy = value;
+        if (Visible && rows.Count == 0) Arrange();
+    }
+
+    internal void UpdateRows(List<Reading> updated)
+    {
+        rows = updated;
+        if (!Visible) return;
+        Arrange();
+        if (fillOnFirstRows && rows.Count > 0)
+        {
+            fillOnFirstRows = false;
+            StartOpeningFill();
+            AnimateFrames();
+        }
+    }
+
+    private void ChangePage(int increment)
+    {
+        int newPage = Math.Max(0, Math.Min(PageCount - 1, page + increment));
+        if (newPage == page) return;
+        page = newPage;
+        Arrange();
+    }
+
+    private int PageCount { get { return Math.Max(1, (rows.Count + pageSize - 1) / pageSize); } }
+    private int Pixels(int value) { return (int)Math.Round(value * scale); }
+
+    private void Arrange()
+    {
+        if (screen == null) return;
+        SuspendLayout();
+        if (scale != fontScale)
+        {
+            var oldTitle = titleFont;
+            var oldControl = controlFont;
+            titleFont = new Font("Segoe UI Semibold", 19 * scale, GraphicsUnit.Pixel);
+            controlFont = new Font("Segoe UI", 12 * scale, GraphicsUnit.Pixel);
+            title.Font = titleFont;
+            Font = controlFont;
+            if (oldTitle != null) oldTitle.Dispose();
+            if (oldControl != null) oldControl.Dispose();
+            fontScale = scale;
+        }
+        int width = Math.Min(workArea.Width, Pixels(368));
+        pageSize = Math.Max(1, Math.Min(6, (workArea.Height - Pixels(124)) / Pixels(RowHeight + Gap)));
+        page = Math.Min(page, PageCount - 1);
+        int shown = Math.Min(pageSize, rows.Count - page * pageSize);
+        int margin = Pixels(MarginSize);
+        int contentWidth = width - 2 * margin;
+        int cardsHeight = Pixels(Math.Max(1, shown) * (RowHeight + Gap) - Gap);
+        bool showFooter = PageCount > 1;
+        int height = Pixels(showFooter ? 106 : 76) + cardsHeight;
+        bool trayOnLeft = workArea.Left > screen.Bounds.Left;
+        bool trayOnTop = workArea.Top > screen.Bounds.Top;
+        int left = trayOnLeft ? workArea.Left + Pixels(8) : workArea.Right - width - Pixels(8);
+        int top = trayOnTop ? workArea.Top + Pixels(8) : workArea.Bottom - height - Pixels(8);
+        SetBounds(Math.Max(workArea.Left, left), Math.Max(workArea.Top, top), width, height);
+        using (var outline = RoundedPath(new RectangleF(0, 0, Width, Height), Pixels(13)))
+            Region = new Region(outline);
+        int headingTop = Pixels(15);
+        int headingHeight = Pixels(30);
+        title.SetBounds(margin, headingTop, contentWidth - Pixels(40), headingHeight);
+        close.SetBounds(width - margin - headingHeight, headingTop, headingHeight, headingHeight);
+        cards.SetBounds(margin, Pixels(56), contentWidth, cardsHeight);
+        int footerTop = cards.Bottom + Pixels(7);
+        footer.SetBounds(margin, footerTop, contentWidth - (PageCount > 1 ? Pixels(65) : 0), Pixels(26));
+        previousPage.SetBounds(width - margin - Pixels(58), footerTop, Pixels(26), Pixels(26));
+        nextPage.SetBounds(width - margin - Pixels(26), footerTop, Pixels(26), Pixels(26));
+        footer.Visible = showFooter;
+        footer.Text = (page + 1) + " / " + PageCount;
+        previousPage.Visible = nextPage.Visible = PageCount > 1;
+        previousPage.Enabled = page > 0;
+        nextPage.Enabled = page + 1 < PageCount;
+        while (cards.Controls.Count > 0) cards.Controls[0].Dispose();
+        if (shown == 0)
+        {
+            cards.Controls.Add(new Label { Text = busy ? "Checking connected devices…" : "No connected devices",
+                TextAlign = ContentAlignment.MiddleCenter, Dock = DockStyle.Fill, BackColor = Card, ForeColor = Muted });
+        }
+        else
+        {
+            float fillProgress = OpeningFillProgress();
+            for (int i = 0; i < shown; i++)
+            {
+                int index = page * pageSize + i;
+                var card = new BatteryCard(rows[index], scale, DeviceColors[index % DeviceColors.Length], index,
+                    preview, AnimateFrames);
+                card.SetBounds(0, Pixels(i * (RowHeight + Gap)), contentWidth, Pixels(RowHeight));
+                card.SetFillProgress(fillProgress);
+                card.MouseWheel += (sender, args) => { if (args.Delta != 0) ChangePage(args.Delta < 0 ? 1 : -1); };
+                cards.Controls.Add(card);
+                if (Visible) card.RestorePointerHover();
+            }
+        }
+        ResumeLayout();
+        SetGlowState();
+        Invalidate();
+    }
+
+    private void SetGlowState()
+    {
+        if (Visible && rows.Count > 0)
+        {
+            glowClock.Start();
+            glowTimer.Start();
+        }
+        else
+        {
+            glowTimer.Stop();
+            glowClock.Stop();
+        }
+    }
+
+    private void StartOpeningFill()
+    {
+        foreach (BatteryCard card in cards.Controls.OfType<BatteryCard>()) card.SetFillProgress(0);
+        openingFillStarted = Stopwatch.GetTimestamp();
+    }
+
+    private float OpeningFillProgress()
+    {
+        if (openingFillStarted == 0) return 1;
+        double elapsed = (Stopwatch.GetTimestamp() - openingFillStarted) * 1000.0 / Stopwatch.Frequency;
+        float remaining = Math.Max(0, 1 - (float)(elapsed / OpeningFillMilliseconds));
+        return 1 - remaining * remaining * remaining;
+    }
+
+    private async void AnimateFrames()
+    {
+        if (animationFramesRunning || !Visible || IsDisposed) return;
+        animationFramesRunning = true;
+        try
+        {
+            // One outstanding wait per panel keeps the UI queue clear when a frame is late.
+            using (var frameTimer = CreateWaitableTimerEx(IntPtr.Zero, null, 2, 0x00100002))
+            {
+                while (Visible && !IsDisposed)
+                {
+                    float fillProgress = OpeningFillProgress();
+                    bool moving = fillProgress < 1;
+                    foreach (BatteryCard card in cards.Controls.OfType<BatteryCard>())
+                    {
+                        card.SetFillProgress(fillProgress);
+                        card.UpdateDpiReveal();
+                        moving |= card.DpiAnimating;
+                    }
+                    if (fillProgress >= 1) openingFillStarted = 0;
+                    if (!moving) break;
+                    int refresh = displayRefreshRate;
+                    if (frameTimer.IsInvalid || !await Task.Run(() => WaitForAnimationFrame(frameTimer, refresh)))
+                        await Task.Delay(Math.Max(1, 1000 / refresh));
+                }
+            }
+        }
+        finally { animationFramesRunning = false; }
+    }
+
+    private static bool WaitForAnimationFrame(SafeWaitHandle timer, int refresh)
+    {
+        long dueTime = -10000000L / refresh;
+        return SetWaitableTimer(timer, ref dueTime, 0, IntPtr.Zero, IntPtr.Zero, false) &&
+            WaitForSingleObject(timer, 50) == 0;
+    }
+
+    private static int MonitorRefreshRate(string deviceName)
+    {
+        var mode = new DisplayMode { Size = 220 };
+        return EnumDisplaySettings(deviceName, -1, ref mode) && mode.Frequency > 1
+            ? (int)Math.Min(1000U, mode.Frequency) : 60;
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 220)]
+    private struct DisplayMode
+    {
+        [FieldOffset(68)] internal ushort Size;
+        [FieldOffset(184)] internal uint Frequency;
+    }
+
+    [DllImport("user32.dll", EntryPoint = "EnumDisplaySettingsW", CharSet = CharSet.Unicode)]
+    private static extern bool EnumDisplaySettings(string deviceName, int modeIndex, ref DisplayMode mode);
+
+    [DllImport("kernel32.dll", EntryPoint = "CreateWaitableTimerExW", CharSet = CharSet.Unicode)]
+    private static extern SafeWaitHandle CreateWaitableTimerEx(IntPtr attributes, string name, uint flags, uint access);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool SetWaitableTimer(SafeWaitHandle timer, ref long dueTime, int period,
+        IntPtr completion, IntPtr argument, bool resume);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint WaitForSingleObject(SafeWaitHandle handle, uint milliseconds);
+
+    private void OnGlowVisibilityChanged(object sender, EventArgs args)
+    {
+        if (!Visible) openingFillStarted = 0;
+        SetGlowState();
+    }
+
+    private static GraphicsPath RoundedPath(RectangleF bounds, float radius)
+    {
+        var path = new GraphicsPath();
+        float diameter = Math.Min(radius * 2, Math.Min(bounds.Width, bounds.Height));
+        if (diameter < 1)
+        {
+            path.AddRectangle(bounds);
+            return path;
+        }
+        path.AddArc(bounds.Left, bounds.Top, diameter, diameter, 180, 90);
+        path.AddArc(bounds.Right - diameter, bounds.Top, diameter, diameter, 270, 90);
+        path.AddArc(bounds.Right - diameter, bounds.Bottom - diameter, diameter, diameter, 0, 90);
+        path.AddArc(bounds.Left, bounds.Bottom - diameter, diameter, diameter, 90, 90);
+        path.CloseFigure();
+        return path;
+    }
+
+    protected override void OnPaint(PaintEventArgs args)
+    {
+        base.OnPaint(args);
+        args.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var pen = new Pen(Line))
+        using (var outline = RoundedPath(new RectangleF(0.5F, 0.5F, Width - 1, Height - 1), Pixels(13)))
+            args.Graphics.DrawPath(pen, outline);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) VisibleChanged -= OnGlowVisibilityChanged;
+        if (disposing) glowTimer.Dispose();
+        base.Dispose(disposing);
+        if (disposing)
+        {
+            if (titleFont != null) titleFont.Dispose();
+            if (controlFont != null) controlFont.Dispose();
+        }
+    }
+
+    protected override void WndProc(ref Message message)
+    {
+        const int DeviceChange = 0x0219, PowerBroadcast = 0x0218, DpiChanged = 0x02E0;
+        base.WndProc(ref message);
+        long reason = message.WParam.ToInt64();
+        if (message.Msg == PowerBroadcast && reason == 4)
+        {
+            var suspending = Suspending;
+            if (suspending != null) suspending();
+        }
+        if (message.Msg == PowerBroadcast && (reason == 7 || reason == 18))
+        {
+            var resumed = Resumed;
+            if (resumed != null) resumed();
+        }
+        if ((message.Msg == DeviceChange && ((reason == 7 && deviceNotifications == IntPtr.Zero)
+            || ((reason == 0x8000 || reason == 0x8004) && IsTrackedHidNotification(message.LParam))))
+            || (message.Msg == PowerBroadcast && (reason == 7 || reason == 18)))
+        {
+            var changed = HardwareChanged;
+            if (changed != null) changed();
+        }
+        if (message.Msg == DpiChanged && Visible)
+        {
+            scale = (reason & 0xffff) / 96F;
+            BeginInvoke((Action)Arrange);
+        }
+    }
+
+    protected override void OnHandleCreated(EventArgs args)
+    {
+        base.OnHandleCreated(args);
+        if (preview) return;
+        var filter = new DeviceInterfaceFilter {
+            Size = Marshal.SizeOf(typeof(DeviceInterfaceFilter)), Type = 5, Class = DeviceReader.HidInterfaceClass
+        };
+        deviceNotifications = RegisterDeviceNotification(Handle, ref filter, 0);
+    }
+
+    protected override void OnHandleDestroyed(EventArgs args)
+    {
+        if (deviceNotifications != IntPtr.Zero)
+        {
+            UnregisterDeviceNotification(deviceNotifications);
+            deviceNotifications = IntPtr.Zero;
+        }
+        base.OnHandleDestroyed(args);
+    }
+
+    private static bool IsTrackedHidNotification(IntPtr data)
+    {
+        const int NameOffset = 28;
+        if (data == IntPtr.Zero || Marshal.ReadInt32(data, 4) != 5) return false;
+        int length = Marshal.ReadInt32(data);
+        if (length < NameOffset + 2 || length > 65536) return false;
+        string path = Marshal.PtrToStringUni(IntPtr.Add(data, NameOffset), (length - NameOffset) / 2);
+        return DeviceReader.HasInterface(path, DeviceReader.KreoInterface)
+            || DeviceReader.HasInterface(path, DeviceReader.SurgeInterface);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DeviceInterfaceFilter
+    {
+        internal int Size, Type, Reserved;
+        internal Guid Class;
+        internal short Name;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr RegisterDeviceNotification(IntPtr recipient, ref DeviceInterfaceFilter filter, int flags);
+
+    [DllImport("user32.dll")]
+    private static extern bool UnregisterDeviceNotification(IntPtr handle);
+
+    private static float MonitorScale(Point point)
+    {
+        try
+        {
+            uint x, y;
+            if (GetDpiForMonitor(MonitorFromPoint(point, 2), 0, out x, out y) == 0 && x > 0) return x / 96F;
+        }
+        catch (EntryPointNotFoundException) { }
+        return 1;
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromPoint(Point point, uint flags);
+    [System.Runtime.InteropServices.DllImport("shcore.dll")]
+    private static extern int GetDpiForMonitor(IntPtr monitor, int type, out uint dpiX, out uint dpiY);
+
+    private sealed class CloseButton : Button
+    {
+        internal CloseButton()
+        {
+            AccessibleName = "Hide battery panel";
+            BackColor = Background;
+            FlatStyle = FlatStyle.Flat;
+            FlatAppearance.BorderSize = 0;
+            FlatAppearance.MouseOverBackColor = Card;
+            FlatAppearance.MouseDownBackColor = Line;
+            UseVisualStyleBackColor = false;
+        }
+
+        protected override void OnPaint(PaintEventArgs args)
+        {
+            base.OnPaint(args);
+            float half = Width * 0.15F;
+            float x = Width / 2F;
+            float y = Height / 2F;
+            args.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var pen = new Pen(TextColor, Math.Max(1.25F, Width / 20F)))
+            {
+                pen.StartCap = pen.EndCap = LineCap.Round;
+                args.Graphics.DrawLine(pen, x - half, y - half, x + half, y + half);
+                args.Graphics.DrawLine(pen, x - half, y + half, x + half, y - half);
+            }
+        }
+    }
+
+    private sealed class BatteryCard : Control
+    {
+        private readonly Reading row;
+        private readonly float scale;
+        private readonly Color color, fillTop, fillBottom;
+        private readonly int phaseOffset;
+        private readonly Font nameFont, levelFont, detailFont;
+        private readonly bool preview;
+        private readonly Action animateFrames;
+        private readonly bool isKreo;
+        private readonly System.Windows.Forms.Timer specRefreshTimer;
+        private bool readingSpecs;
+        private string dpiText = "\u2013", pollingText = "\u2013";
+        private bool hovered;
+        private bool dockExpanded;
+        private Point? hoverEntry;
+        private Size hoverOutlineSize;
+        private PointF[] hoverOutlinePoints;
+        private float[] hoverOutlineOffsets;
+        private float hoverOutlineOrigin;
+        private const float DockDuration = 475, DockReturnDuration = 180, HoverOutlineDuration = 380;
+        private float dockTime, dockTimeFrom, dockPresence = 1, dockPresenceFrom = 1;
+        private long dpiStarted, hoverOutlineStarted;
+        private float hoverOutlineProgress = 1;
+        private float glow = -1, dockGlow, fillProgress = 1;
+        private static readonly Color Track = Color.FromArgb(34, 34, 41);
+        private const TextFormatFlags TextFlags = TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis |
+            TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding;
+
+        internal BatteryCard(Reading row, float scale, Color accent, int index, bool preview = false, Action animateFrames = null)
+        {
+            this.row = row;
+            this.scale = scale;
+            this.preview = preview;
+            this.animateFrames = animateFrames;
+            isKreo = row.Id == DeviceReader.KreoId;
+            color = accent;
+            fillTop = ControlPaint.Light(accent, 0.16F);
+            fillBottom = Color.FromArgb(accent.R * 88 / 100, accent.G * 88 / 100, accent.B * 88 / 100);
+            phaseOffset = index * 235;
+            nameFont = new Font("Segoe UI Semibold", 14F * scale, GraphicsUnit.Pixel);
+            levelFont = new Font("Segoe UI Semibold", 12F * scale, GraphicsUnit.Pixel);
+            detailFont = new Font("Segoe UI", 11F * scale, GraphicsUnit.Pixel);
+            AccessibleRole = AccessibleRole.StaticText;
+            AccessibleName = row.Name + ", " + row.Connection + (row.Earbuds == null
+                ? (row.Percent.HasValue ? ", " + row.Percent.Value + "%" : "") +
+                    (row.Charging && !row.LastKnown ? ", charging" : "")
+                : ", left " + FormatLevel(row.Earbuds.Left) +
+                    (row.Earbuds.LeftCharging && !row.EarbudsLastKnown ? " charging" : "") +
+                    ", right " + FormatLevel(row.Earbuds.Right) +
+                    (row.Earbuds.RightCharging && !row.EarbudsLastKnown ? " charging" : ""));
+            SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            SetStyle(ControlStyles.Selectable, isKreo);
+            TabStop = isKreo;
+            if (isKreo && !preview)
+            {
+                specRefreshTimer = new System.Windows.Forms.Timer { Interval = 1000 };
+                specRefreshTimer.Tick += (sender, args) => RefreshMouseSpecs();
+            }
+            BackColor = Background;
+        }
+
+        internal void RestorePointerHover()
+        {
+            if (!isKreo) return;
+            Point pointer = PointToClient(Cursor.Position);
+            if (ClientRectangle.Contains(pointer)) BeginPointerHover(pointer);
+        }
+
+        protected override void OnMouseEnter(EventArgs args)
+        {
+            base.OnMouseEnter(args);
+            if (isKreo) BeginPointerHover(PointToClient(Cursor.Position));
+        }
+
+        private void BeginPointerHover(Point pointer)
+        {
+            if (hovered) return;
+            StartHoverOutline(pointer);
+            hovered = true;
+            if (dockExpanded)
+            {
+                Invalidate();
+                if (animateFrames != null) animateFrames();
+                return;
+            }
+            UpdateDockState();
+        }
+
+        private void StartHoverOutline(Point? pointer)
+        {
+            hoverEntry = pointer;
+            hoverOutlinePoints = null;
+            hoverOutlineProgress = 0;
+            hoverOutlineStarted = Stopwatch.GetTimestamp();
+        }
+
+        protected override void OnMouseLeave(EventArgs args)
+        {
+            hovered = false;
+            UpdateDockState();
+            base.OnMouseLeave(args);
+        }
+
+        protected override void OnGotFocus(EventArgs args)
+        {
+            base.OnGotFocus(args);
+            UpdateDockState();
+            if (isKreo) Invalidate();
+        }
+
+        protected override void OnLostFocus(EventArgs args)
+        {
+            base.OnLostFocus(args);
+            UpdateDockState();
+            if (isKreo) Invalidate();
+        }
+
+        protected override void OnChangeUICues(UICuesEventArgs args)
+        {
+            base.OnChangeUICues(args);
+            if (args.ChangeFocus) UpdateDockState();
+        }
+
+        protected override void OnVisibleChanged(EventArgs args)
+        {
+            base.OnVisibleChanged(args);
+            if (Visible) return;
+            hovered = false;
+            dockExpanded = false;
+            dockTime = 0;
+            dockPresence = 1;
+            hoverEntry = null;
+            hoverOutlinePoints = null;
+            if (specRefreshTimer != null && !Disposing) specRefreshTimer.Stop();
+        }
+
+        private void UpdateDockState()
+        {
+            if (!isKreo || !Visible || Disposing || IsDisposed) return;
+            bool expand = hovered || (Focused && ShowFocusCues);
+            if (expand == dockExpanded) return;
+            UpdateDpiReveal();
+            dockTimeFrom = dockTime;
+            dockPresenceFrom = dockPresence;
+            dockExpanded = expand;
+            dpiStarted = Stopwatch.GetTimestamp();
+            if (expand && !hovered) StartHoverOutline(null);
+            if (animateFrames != null) animateFrames();
+            if (expand) RefreshMouseSpecs();
+            else if (specRefreshTimer != null) specRefreshTimer.Stop();
+        }
+
+        private async void RefreshMouseSpecs()
+        {
+            if (!dockExpanded || !Visible || Disposing || IsDisposed || readingSpecs) return;
+            if (specRefreshTimer != null) specRefreshTimer.Stop();
+            readingSpecs = true;
+            try
+            {
+                var specs = preview
+                    ? new KreoMouseSpecs(Tuple.Create(1600, 1600), 1000)
+                    : await Task.Run(() => DeviceReader.ReadKreoSpecs());
+                if (Disposing || IsDisposed || specs == null) return;
+                string previousDpi = dpiText, previousPolling = pollingText;
+                var dpi = specs.Dpi;
+                if (dpi != null)
+                    dpiText = dpi.Item1 == dpi.Item2 ? dpi.Item1.ToString() : dpi.Item1 + " / " + dpi.Item2;
+                if (specs.PollingRateHz.HasValue) pollingText = specs.PollingRateHz.Value + " Hz";
+                if (previousDpi != dpiText || previousPolling != pollingText)
+                {
+                    AccessibleDescription = "DPI " + dpiText + ", polling " + pollingText;
+                    if (Visible && dockExpanded) Invalidate();
+                }
+            }
+            finally
+            {
+                readingSpecs = false;
+                if (specRefreshTimer != null && dockExpanded && Visible && !Disposing && !IsDisposed)
+                    specRefreshTimer.Start();
+            }
+        }
+
+        internal bool DpiAnimating
+        {
+            get
+            {
+                return dockExpanded
+                    ? dockTime < DockDuration || dockPresence < 1 || hoverOutlineProgress < 1
+                    : dockTime > 0;
+            }
+        }
+
+        internal void UpdateDpiReveal()
+        {
+            if (!DpiAnimating) return;
+            long now = Stopwatch.GetTimestamp();
+            float elapsed = (float)((now - dpiStarted) * 1000.0 / Stopwatch.Frequency);
+            float remaining = Math.Max(0, 1 - elapsed / DockReturnDuration);
+            float easeOutRemaining = remaining * remaining;
+            if (dockExpanded)
+            {
+                dockTime = Math.Min(DockDuration, dockTimeFrom + elapsed);
+                dockPresence = 1 - (1 - dockPresenceFrom) * easeOutRemaining;
+                float traceElapsed = (float)((now - hoverOutlineStarted) * 1000.0 / Stopwatch.Frequency);
+                hoverOutlineProgress = Math.Min(1, traceElapsed / HoverOutlineDuration);
+            }
+            else
+            {
+                // Fade and return every element immediately from its current position.
+                dockPresence = dockPresenceFrom * easeOutRemaining;
+                if (remaining == 0)
+                {
+                    dockTime = 0;
+                    dockPresence = 1;
+                    if (!hovered)
+                    {
+                        hoverEntry = null;
+                        hoverOutlinePoints = null;
+                    }
+                }
+            }
+            Invalidate();
+        }
+
+        private float DockProgress(float delay, float duration)
+        {
+            return DockEase((dockTime - delay) / duration) * dockPresence;
+        }
+
+        private Color CardSurface
+        {
+            get
+            {
+                if (!isKreo || dockTime == 0) return Card;
+                int lift = (int)Math.Round(5 * DockProgress(0, 280));
+                return Color.FromArgb(Card.R + lift, Card.G + lift, Card.B + lift);
+            }
+        }
+
+        private int Px(int value) { return (int)Math.Round(value * scale); }
+
+        private Rectangle Bar
+        {
+            get
+            {
+                Rectangle track = TrackBounds(BatteryArea, 0);
+                if (!isKreo || dockTime == 0) return track;
+                RectangleF moving = DockBarBounds(DockProgress(0, 420));
+                return Rectangle.FromLTRB((int)Math.Floor(moving.Left), (int)Math.Floor(moving.Top),
+                    (int)Math.Ceiling(moving.Right), (int)Math.Ceiling(moving.Bottom));
+            }
+        }
+
+        private RectangleF DockBarBounds(float dock)
+        {
+            Rectangle rest = TrackBounds(BatteryArea, 0);
+            float left = rest.Left * (1 - dock);
+            float right = Width - (Width - rest.Right) * (1 - dock);
+            float bottom = rest.Bottom + (Height - rest.Bottom) * dock;
+            float height = rest.Height + (3 * scale - rest.Height) * dock;
+            return new RectangleF(left, bottom - height, right - left, height);
+        }
+
+        private Rectangle BatteryArea
+        {
+            get { return Rectangle.FromLTRB(Px(13), Px(28), Width - Px(13), Px(53)); }
+        }
+
+        private Rectangle SideBounds(bool right)
+        {
+            Rectangle area = BatteryArea;
+            int middle = Width / 2;
+            int innerGap = Px(10);
+            return right
+                ? Rectangle.FromLTRB(middle + innerGap, area.Top, area.Right, area.Bottom)
+                : Rectangle.FromLTRB(area.Left, area.Top, middle - innerGap, area.Bottom);
+        }
+
+        private Rectangle EarbudBar(Rectangle side)
+        {
+            return TrackBounds(side, Px(28));
+        }
+
+        private Rectangle TrackBounds(Rectangle area, int leadingSpace)
+        {
+            int start = area.Left + leadingSpace;
+            int end = LevelBounds(area).Left - Px(7);
+            int height = Px(53) - Px(48);
+            return new Rectangle(start, area.Top + (area.Height - height) / 2, Math.Max(0, end - start), height);
+        }
+
+        private Rectangle LevelBounds(Rectangle area)
+        {
+            int width = Px(31);
+            return new Rectangle(area.Right - width, area.Top, width, area.Height);
+        }
+
+        internal void UpdateGlow(long milliseconds)
+        {
+            long phase = (milliseconds + phaseOffset) % 2300;
+            float position = phase < 1700 ? phase / 1700F : -1;
+            dockGlow = phase / 2300F;
+            if (position == glow && !(isKreo && dockTime > 0)) return;
+            glow = position;
+            if (!DpiAnimating) InvalidateBars();
+        }
+
+        internal void SetFillProgress(float progress)
+        {
+            if (fillProgress == progress) return;
+            fillProgress = progress;
+            if (!DpiAnimating) InvalidateBars();
+        }
+
+        private void InvalidateBars()
+        {
+            if (row.Earbuds == null) Invalidate(Bar);
+            else
+            {
+                Invalidate(EarbudBar(SideBounds(false)));
+                Invalidate(EarbudBar(SideBounds(true)));
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs args)
+        {
+            var graphics = args.Graphics;
+            graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            bool barOnly = row.Earbuds == null ? dockTime == 0 && Bar.Contains(args.ClipRectangle) :
+                EarbudBar(SideBounds(false)).Contains(args.ClipRectangle) ||
+                EarbudBar(SideBounds(true)).Contains(args.ClipRectangle);
+            if (barOnly)
+            {
+                PaintBars(graphics);
+                return;
+            }
+            using (var shape = CardOutline())
+            using (var brush = new SolidBrush(CardSurface))
+            using (var outline = new Pen(isKreo && Focused && ShowFocusCues ? color : Line))
+            {
+                graphics.FillPath(brush, shape);
+                graphics.DrawPath(outline, shape);
+            }
+            int pad = Px(13);
+            int contentWidth = Width - 2 * pad;
+            bool charging = row.Charging && !row.LastKnown;
+            const string chargingLabel = "Charging";
+            var measureBounds = new Size(contentWidth, Px(20));
+            const TextFormatFlags measureFlags = TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine;
+            int chargingWidth = charging ? Math.Min(contentWidth / 2,
+                TextRenderer.MeasureText(graphics, chargingLabel, detailFont, measureBounds, measureFlags).Width + Px(2)) : 0;
+            string connection = charging ? row.Connection + "\u00a0\u00a0\u00b7\u00a0\u00a0" : row.Connection;
+            int connectionWidth = Math.Min(contentWidth / 2 - chargingWidth,
+                TextRenderer.MeasureText(graphics, connection, detailFont, measureBounds, measureFlags).Width + Px(4));
+            int nameWidth = Math.Max(0, contentWidth - connectionWidth - chargingWidth - Px(12));
+            TextRenderer.DrawText(graphics, row.Name, nameFont, new Rectangle(pad, Px(6), nameWidth, Px(20)),
+                TextColor, TextFlags);
+            if (connectionWidth > 0)
+                TextRenderer.DrawText(graphics, connection, detailFont,
+                    new Rectangle(Width - pad - chargingWidth - connectionWidth, Px(6), connectionWidth, Px(20)),
+                    Muted, TextFlags | TextFormatFlags.Right);
+            if (chargingWidth > 0)
+                TextRenderer.DrawText(graphics, chargingLabel, detailFont,
+                    new Rectangle(Width - pad - chargingWidth, Px(6), chargingWidth, Px(20)),
+                    color, TextFlags | TextFormatFlags.Right);
+            if (row.Earbuds == null) PaintLevel(graphics, LevelBounds(BatteryArea), row.Percent);
+            else
+            {
+                PaintEarbud(graphics, SideBounds(false), "L", row.Earbuds.Left, row.Earbuds.LeftCharging);
+                PaintEarbud(graphics, SideBounds(true), "R", row.Earbuds.Right, row.Earbuds.RightCharging);
+            }
+            PaintBars(graphics);
+            if (isKreo && dockTime > 50)
+            {
+                Rectangle area = BatteryArea;
+                PaintDockSpecs(graphics,
+                    Rectangle.FromLTRB(area.Left, area.Top, LevelBounds(area).Left - Px(7), area.Bottom));
+            }
+        }
+
+        private void PaintDockSpecs(Graphics graphics, Rectangle bounds)
+        {
+            var saved = graphics.Save();
+            try
+            {
+                graphics.SetClip(bounds, CombineMode.Intersect);
+                using (var format = new StringFormat(StringFormat.GenericTypographic)
+                {
+                    LineAlignment = StringAlignment.Center,
+                    FormatFlags = StringFormatFlags.NoWrap | StringFormatFlags.MeasureTrailingSpaces
+                })
+                {
+                    float next = bounds.Left + Math.Min(Px(101), bounds.Width / 2F);
+                    PaintDockSpec(graphics, bounds, bounds.Left, next - Px(8), "DPI", dpiText, 50, format);
+                    int dividerAlpha = (int)(36 * DockProgress(85, 260));
+                    float dividerTop = bounds.Top + (bounds.Height - Px(12)) / 2F + DockSlide(75);
+                    using (var divider = new Pen(Color.FromArgb(dividerAlpha, Color.White)))
+                        graphics.DrawLine(divider, next, dividerTop, next, dividerTop + Px(12));
+                    PaintDockSpec(graphics, bounds, next + Px(11), bounds.Right, "POLLING", pollingText, 95, format);
+                }
+            }
+            finally { graphics.Restore(saved); }
+        }
+
+        private void PaintDockSpec(Graphics graphics, Rectangle bounds, float x, float right, string label,
+            string value, float delay, StringFormat format)
+        {
+            int alpha = (int)(255 * DockProgress(delay + 10, 260));
+            float y = bounds.Top + DockSlide(delay);
+            float valueX = x + graphics.MeasureString(label, detailFont, PointF.Empty, format).Width + Px(6);
+            using (var labelBrush = new SolidBrush(Color.FromArgb(alpha, Muted)))
+            using (var valueBrush = new SolidBrush(Color.FromArgb(alpha, TextColor)))
+            {
+                graphics.DrawString(label, detailFont, labelBrush,
+                    new RectangleF(x, y, Math.Max(1, right - x), bounds.Height), format);
+                graphics.DrawString(value, levelFont, valueBrush,
+                    new RectangleF(valueX, y, Math.Max(1, right - valueX), bounds.Height), format);
+            }
+        }
+
+        private float DockSlide(float delay)
+        {
+            return -Px(16) * (1 - DockProgress(delay, 380));
+        }
+
+        private static float DockEase(float time)
+        {
+            if (time <= 0) return 0;
+            if (time >= 1) return 1;
+            // Solve the x component of cubic-bezier(.22, 1, .36, 1) for the timeline position.
+            float low = 0, high = 1;
+            for (int i = 0; i < 12; i++)
+            {
+                float t = (low + high) / 2;
+                float u = 1 - t;
+                float x = .66F * u * u * t + 1.08F * u * t * t + t * t * t;
+                if (x < time) low = t;
+                else high = t;
+            }
+            float remaining = 1 - (low + high) / 2;
+            return 1 - remaining * remaining * remaining;
+        }
+
+        private static string FormatLevel(int? percent)
+        {
+            return percent.HasValue ? percent.Value + "%" : "-";
+        }
+
+        private void PaintEarbud(Graphics graphics, Rectangle side, string label, int? percent, bool charging)
+        {
+            int diameter = Px(20);
+            var badge = new Rectangle(side.Left, side.Top + (side.Height - diameter) / 2, diameter, diameter);
+            using (var fill = new SolidBrush(Background))
+            using (var outline = new Pen(charging && !row.EarbudsLastKnown ? color : Line, Math.Max(1, scale)))
+            {
+                graphics.FillEllipse(fill, badge);
+                graphics.DrawEllipse(outline, badge);
+            }
+            TextRenderer.DrawText(graphics, label, detailFont, badge, TextColor, TextFlags | TextFormatFlags.HorizontalCenter);
+            PaintLevel(graphics, LevelBounds(side), percent);
+        }
+
+        private void PaintLevel(Graphics graphics, Rectangle area, int? percent)
+        {
+            TextRenderer.DrawText(graphics, FormatLevel(percent), levelFont, area,
+                percent.HasValue ? TextColor : Muted, TextFlags | TextFormatFlags.Right);
+        }
+
+        private void PaintBars(Graphics graphics)
+        {
+            if (isKreo && dockTime > 0)
+            {
+                float dock = DockProgress(0, 420);
+                using (var outline = CardOutline())
+                {
+                    var saved = graphics.Save();
+                    try
+                    {
+                        graphics.SetClip(outline, CombineMode.Intersect);
+                        PaintBar(graphics, DockBarBounds(dock), row.Percent, dock);
+                    }
+                    finally { graphics.Restore(saved); }
+                    PaintHoverOutline(graphics);
+                }
+                return;
+            }
+            if (row.Earbuds == null)
+                PaintBar(graphics, Bar, row.Percent);
+            else
+            {
+                PaintBar(graphics, EarbudBar(SideBounds(false)), row.Earbuds.Left);
+                PaintBar(graphics, EarbudBar(SideBounds(true)), row.Earbuds.Right);
+            }
+        }
+
+        private void PaintHoverOutline(Graphics graphics)
+        {
+            // Start with a short segment centered on the entry point.
+            float progress = Math.Max(.008F, hoverOutlineProgress);
+            float width = Math.Max(1, scale);
+            using (var outline = CardOutline(width / 2))
+            using (var trace = progress < 1 ? TraceHoverOutline(outline, progress) : null)
+            using (var edge = new Pen(Color.FromArgb((int)(100 * dockPresence), color), width))
+            {
+                edge.StartCap = edge.EndCap = LineCap.Round;
+                graphics.DrawPath(edge, trace ?? outline);
+            }
+        }
+
+        private GraphicsPath TraceHoverOutline(GraphicsPath outline, float progress)
+        {
+            if (hoverOutlinePoints == null || hoverOutlineSize != ClientSize)
+                MeasureHoverOutline(outline);
+
+            int count = hoverOutlinePoints.Length;
+            float perimeter = hoverOutlineOffsets[count];
+            float length = perimeter * progress;
+            float start = (hoverOutlineOrigin + perimeter - length / 2) % perimeter;
+            float end = start + length;
+            var trace = new GraphicsPath();
+            for (int lap = 0; lap <= 1 && end > lap * perimeter; lap++)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    float from = hoverOutlineOffsets[i] + lap * perimeter;
+                    float to = hoverOutlineOffsets[i + 1] + lap * perimeter;
+                    float visibleFrom = Math.Max(from, start), visibleTo = Math.Min(to, end);
+                    if (visibleFrom >= visibleTo) continue;
+                    PointF a = hoverOutlinePoints[i], b = hoverOutlinePoints[(i + 1) % count];
+                    trace.AddLine(AlongEdge(a, b, (visibleFrom - from) / (to - from)),
+                        AlongEdge(a, b, (visibleTo - from) / (to - from)));
+                }
+            }
+            return trace;
+        }
+
+        private void MeasureHoverOutline(GraphicsPath outline)
+        {
+            using (var flattened = (GraphicsPath)outline.Clone())
+            {
+                flattened.Flatten(null, .3F);
+                hoverOutlinePoints = flattened.PathPoints;
+            }
+            hoverOutlineSize = ClientSize;
+            int count = hoverOutlinePoints.Length;
+            hoverOutlineOffsets = new float[count + 1];
+            var pointer = hoverEntry ?? new Point(Width / 2, 0);
+            float nearest = float.PositiveInfinity;
+            for (int i = 0; i < count; i++)
+            {
+                PointF a = hoverOutlinePoints[i], b = hoverOutlinePoints[(i + 1) % count];
+                float x = b.X - a.X, y = b.Y - a.Y;
+                float squaredLength = x * x + y * y;
+                float length = (float)Math.Sqrt(squaredLength);
+                hoverOutlineOffsets[i + 1] = hoverOutlineOffsets[i] + length;
+                if (length == 0) continue;
+                float fraction = Math.Max(0, Math.Min(1,
+                    ((pointer.X - a.X) * x + (pointer.Y - a.Y) * y) / squaredLength));
+                PointF point = AlongEdge(a, b, fraction);
+                float dx = point.X - pointer.X, dy = point.Y - pointer.Y;
+                float distance = dx * dx + dy * dy;
+                if (distance >= nearest) continue;
+                nearest = distance;
+                hoverOutlineOrigin = hoverOutlineOffsets[i] + fraction * length;
+            }
+        }
+
+        private static PointF AlongEdge(PointF a, PointF b, float fraction)
+        {
+            return new PointF(a.X + (b.X - a.X) * fraction, a.Y + (b.Y - a.Y) * fraction);
+        }
+
+        private GraphicsPath CardOutline(float inset = 0)
+        {
+            return RoundedPath(new RectangleF(0.5F + inset, 0.5F + inset,
+                Width - 1 - 2 * inset, Height - 1 - 2 * inset), Px(12) - inset);
+        }
+
+        private void PaintBar(Graphics graphics, RectangleF bar, int? percent, float dock = 0)
+        {
+            if (bar.Width <= 2 || bar.Height <= 2) return;
+            float rounded = 1 - dock;
+            if (dock == 0)
+            {
+                using (var background = new SolidBrush(CardSurface)) graphics.FillRectangle(background, bar);
+            }
+            var trackBounds = RectangleF.Inflate(bar, -.5F * rounded, -.5F * rounded);
+            int trackAlpha = (int)(255 * rounded);
+            if (trackAlpha > 0)
+            {
+                using (var track = new SolidBrush(Color.FromArgb(trackAlpha, Track)))
+                using (var outline = new Pen(Color.FromArgb(trackAlpha, Line)))
+                using (var trackShape = RoundedPath(trackBounds, trackBounds.Height / 2F * rounded))
+                {
+                    graphics.FillPath(track, trackShape);
+                    graphics.DrawPath(outline, trackShape);
+                }
+            }
+
+            var inner = RectangleF.Inflate(bar, 0, -rounded);
+            float targetWidth = (float)Math.Floor(inner.Width * percent.GetValueOrDefault() / 100);
+            float fillWidth = targetWidth * fillProgress;
+            if (targetWidth > 0 && fillWidth < 1) return;
+            RectangleF level = targetWidth > 0 ? new RectangleF(inner.X, inner.Y, fillWidth, inner.Height) : inner;
+            using (var shape = RoundedPath(level, level.Height / 2F * rounded))
+            {
+                if (fillWidth > 0)
+                {
+                    using (var fill = new LinearGradientBrush(level, fillTop, fillBottom, LinearGradientMode.Vertical))
+                        graphics.FillPath(fill, shape);
+                }
+                float sweep = dock > 0 ? dockGlow : glow;
+                if (sweep >= 0 && (fillWidth > 0 || trackAlpha > 0))
+                    PaintGlow(graphics, level, shape, fillWidth > 0, sweep, dock);
+            }
+        }
+
+        private void PaintGlow(Graphics graphics, RectangleF level, GraphicsPath shape, bool hasFill, float sweepPosition, float dock)
+        {
+            float glowWidth = Math.Min(Px(48), Math.Max(Px(10), level.Width / 3F));
+            float left = level.Left - glowWidth + sweepPosition * (level.Width + glowWidth);
+            var sweep = new RectangleF(left, level.Top, glowWidth, level.Height);
+            var saved = graphics.Save();
+            try
+            {
+                graphics.SetClip(shape, CombineMode.Intersect);
+                Color shine = hasFill ? Color.White : color;
+                Color clear = Color.FromArgb(0, shine);
+                float opacity = hasFill ? 1 : 1 - dock;
+                using (var light = new LinearGradientBrush(sweep, clear, clear, LinearGradientMode.Horizontal))
+                {
+                    light.InterpolationColors = new ColorBlend
+                    {
+                        Positions = new[] { 0F, 0.30F, 0.52F, 0.72F, 1F },
+                        Colors = new[] { clear, Color.FromArgb((int)((24 + 26 * dock) * opacity), shine),
+                            Color.FromArgb((int)((98 + 85 * dock) * opacity), shine),
+                            Color.FromArgb((int)((32 + 28 * dock) * opacity), shine), clear }
+                    };
+                    graphics.FillRectangle(light, sweep);
+                }
+            }
+            finally { graphics.Restore(saved); }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                nameFont.Dispose();
+                levelFont.Dispose();
+                detailFont.Dispose();
+                if (specRefreshTimer != null) specRefreshTimer.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+}
