@@ -48,9 +48,12 @@ A current reading below 30% also adds a red button to the Windows taskbar. Click
 
 BatEye scans every 60 seconds while it’s running and checks newly connected supported devices sooner. If a device temporarily misses a read, its card keeps the last known value and animates the bar while waiting for a fresh reading. Last known values are excluded from alerts. A dash means a level has yet to be reported.
 
+Hover over a device card to see its estimated time remaining. Discharge estimates marked `~` use a starting assumption until BatEye sees enough battery level changes. Devices that report charging show their charging state in the card color and reveal the estimated time to full once BatEye has measured their charging rate. Each earbud learns its own rates, and hovering over the earbuds card shows both times. BatEye keeps learned rates while the tray app is running.
+
 ## Project structure
 
 - [Program.cs](Program.cs) contains the WinForms tray app, battery panel, and polling schedule.
+- [BatteryEstimates.cs](BatteryEstimates.cs) tracks per-device battery changes and estimates discharge and charging times.
 - [Devices.cs](Devices.cs) discovers devices and reads battery data through Windows APIs and the Chimera V2 USB receiver.
 - [NordBudsBattery.cs](NordBudsBattery.cs) reads individual earbud levels.
 - [SurgeUltra.cs](SurgeUltra.cs) and [SurgeBatteryLink.cs](SurgeBatteryLink.cs) handle controller detection and the Bluetooth companion connection.

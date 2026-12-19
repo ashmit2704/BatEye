@@ -32,13 +32,21 @@ internal static class Program
             Application.SetCompatibleTextRenderingDefault(false);
             using (var panel = new BatteryPanel(preview: true))
             {
-                panel.UpdateRows(new List<Reading>
+                var estimates = new BatteryEstimates();
+                var rows = new List<Reading>
                 {
                     new Reading { Id = DeviceReader.KreoId, Name = "Kreo Chimera V2", Connection = "2.4 GHz dongle", Percent = 82 },
                     new Reading { Id = "earbuds", Name = "OnePlus Nord Buds 3r", Connection = "Bluetooth",
-                        Earbuds = new EarbudBattery(40, 73, false, false) },
+                        Earbuds = new EarbudBattery(40, 73, true, false) },
                     new Reading { Id = "laptop", Name = "Laptop battery", Connection = "System", Percent = 68 }
-                });
+                };
+                for (int minute = 0; minute <= 18; minute++)
+                {
+                    rows[1].Earbuds = new EarbudBattery(22 + minute, 73, true, false);
+                    rows[2].Percent = 74 - minute / 3;
+                    estimates.Update(rows, TimeSpan.FromMinutes(minute));
+                }
+                panel.UpdateRows(rows);
                 panel.Present(Cursor.Position);
                 Application.Run(panel);
             }
@@ -88,6 +96,8 @@ internal sealed class TrayApp : ApplicationContext
     private readonly System.Windows.Forms.Timer connectionTimer;
     private readonly List<DeviceWatcher> watchers = new List<DeviceWatcher>();
     private readonly DeviceReader reader = new DeviceReader();
+    private readonly BatteryEstimates estimates = new BatteryEstimates();
+    private readonly Stopwatch readingClock = Stopwatch.StartNew();
     private SurgeBatteryLink surgeBattery;
     private bool busy, discoveryBusy, batteryPending, suspended, exiting;
     private int topologyVersion;
@@ -127,6 +137,7 @@ internal sealed class TrayApp : ApplicationContext
         topologyVersion++;
         timer.Stop();
         connectionTimer.Stop();
+        estimates.EndRuns();
         if (surgeBattery != null) surgeBattery.Close();
         surgeBattery = null;
     }
@@ -207,6 +218,8 @@ internal sealed class TrayApp : ApplicationContext
             if (changed)
             {
                 version = ++topologyVersion;
+                foreach (Reading old in displayed.Where(old => !merged.Any(row => SameConnection(old, row))))
+                    estimates.EndRun(old);
                 Publish(merged);
             }
             if (added)
@@ -236,6 +249,10 @@ internal sealed class TrayApp : ApplicationContext
                 row.Status = old.Status;
                 row.Earbuds = old.Earbuds;
                 row.EarbudsLastKnown = old.EarbudsLastKnown || old.Connection != row.Connection;
+                row.OnExternalPower = old.OnExternalPower;
+                row.TimeEstimate = old.TimeEstimate;
+                row.LeftTimeEstimate = old.LeftTimeEstimate;
+                row.RightTimeEstimate = old.RightTimeEstimate;
             }
             else if ((old.Connection == "Bluetooth" && snapshot.Classic == null)
                 || (old.Connection == "Bluetooth LE" && snapshot.LowEnergy == null)
@@ -289,7 +306,11 @@ internal sealed class TrayApp : ApplicationContext
         {
             var link = surgeBattery;
             var rows = await Task.Run(() => reader.Read(false, link));
-            if (!exiting && version == topologyVersion) Publish(rows);
+            if (!exiting && version == topologyVersion)
+            {
+                estimates.Update(rows, readingClock.Elapsed);
+                Publish(rows);
+            }
         }
         catch (Exception error)
         {
@@ -692,7 +713,15 @@ internal sealed class BatteryPanel : Form
         previousPage.Visible = nextPage.Visible = PageCount > 1;
         previousPage.Enabled = page > 0;
         nextPage.Enabled = page + 1 < PageCount;
-        while (cards.Controls.Count > 0) cards.Controls[0].Dispose();
+        bool reuseCards = shown > 0 && cards.Controls.Count == shown;
+        for (int i = 0; reuseCards && i < shown; i++)
+        {
+            int index = page * pageSize + i;
+            var card = cards.Controls[i] as BatteryCard;
+            reuseCards = card != null && card.Matches(rows[index], scale, index);
+        }
+        if (!reuseCards)
+            while (cards.Controls.Count > 0) cards.Controls[0].Dispose();
         if (shown == 0)
         {
             cards.Controls.Add(new Label { Text = busy ? "Checking connected devices…" : "No connected devices",
@@ -704,12 +733,21 @@ internal sealed class BatteryPanel : Form
             for (int i = 0; i < shown; i++)
             {
                 int index = page * pageSize + i;
-                var card = new BatteryCard(rows[index], scale, DeviceColors[index % DeviceColors.Length], index,
-                    preview, AnimateFrames);
+                BatteryCard card;
+                if (reuseCards)
+                {
+                    card = (BatteryCard)cards.Controls[i];
+                    card.UpdateReading(rows[index]);
+                }
+                else
+                {
+                    card = new BatteryCard(rows[index], scale, DeviceColors[index % DeviceColors.Length], index,
+                        preview, AnimateFrames);
+                    card.MouseWheel += (sender, args) => { if (args.Delta != 0) ChangePage(args.Delta < 0 ? 1 : -1); };
+                }
                 card.SetBounds(0, Pixels(i * (RowHeight + Gap)), contentWidth, Pixels(RowHeight));
                 card.SetFillProgress(fillProgress);
-                card.MouseWheel += (sender, args) => { if (args.Delta != 0) ChangePage(args.Delta < 0 ? 1 : -1); };
-                cards.Controls.Add(card);
+                if (!reuseCards) cards.Controls.Add(card);
                 if (Visible) card.RestorePointerHover();
             }
         }
@@ -762,8 +800,8 @@ internal sealed class BatteryPanel : Form
                     foreach (BatteryCard card in cards.Controls.OfType<BatteryCard>())
                     {
                         card.SetFillProgress(fillProgress);
-                        card.UpdateDpiReveal();
-                        moving |= card.DpiAnimating;
+                        card.UpdateHoverAnimation();
+                        moving |= card.HoverAnimating;
                     }
                     if (fillProgress >= 1) openingFillStarted = 0;
                     if (!moving) break;
@@ -975,7 +1013,7 @@ internal sealed class BatteryPanel : Form
 
     private sealed class BatteryCard : Control
     {
-        private readonly Reading row;
+        private Reading row;
         private readonly float scale;
         private readonly Color color, fillTop, fillBottom;
         private readonly int phaseOffset;
@@ -986,6 +1024,7 @@ internal sealed class BatteryPanel : Form
         private readonly System.Windows.Forms.Timer specRefreshTimer;
         private bool readingSpecs;
         private string dpiText = "\u2013", pollingText = "\u2013";
+        private string timeText, leftTimeText, rightTimeText;
         private bool hovered;
         private bool dockExpanded;
         private Point? hoverEntry;
@@ -995,7 +1034,7 @@ internal sealed class BatteryPanel : Form
         private float hoverOutlineOrigin;
         private const float DockDuration = 475, DockReturnDuration = 180, HoverOutlineDuration = 380;
         private float dockTime, dockTimeFrom, dockPresence = 1, dockPresenceFrom = 1;
-        private long dpiStarted, hoverOutlineStarted;
+        private long hoverStarted, hoverOutlineStarted;
         private float hoverOutlineProgress = 1;
         private float glow = -1, dockGlow, fillProgress = 1;
         private static readonly Color Track = Color.FromArgb(34, 34, 41);
@@ -1004,7 +1043,6 @@ internal sealed class BatteryPanel : Form
 
         internal BatteryCard(Reading row, float scale, Color accent, int index, bool preview = false, Action animateFrames = null)
         {
-            this.row = row;
             this.scale = scale;
             this.preview = preview;
             this.animateFrames = animateFrames;
@@ -1017,17 +1055,10 @@ internal sealed class BatteryPanel : Form
             levelFont = new Font("Segoe UI Semibold", 12F * scale, GraphicsUnit.Pixel);
             detailFont = new Font("Segoe UI", 11F * scale, GraphicsUnit.Pixel);
             AccessibleRole = AccessibleRole.StaticText;
-            AccessibleName = row.Name + ", " + row.Connection + (row.Earbuds == null
-                ? (row.Percent.HasValue ? ", " + row.Percent.Value + "%" : "") +
-                    (row.Charging && !row.LastKnown ? ", charging" : "")
-                : ", left " + FormatLevel(row.Earbuds.Left) +
-                    (row.Earbuds.LeftCharging && !row.EarbudsLastKnown ? " charging" : "") +
-                    ", right " + FormatLevel(row.Earbuds.Right) +
-                    (row.Earbuds.RightCharging && !row.EarbudsLastKnown ? " charging" : ""));
+            UpdateReading(row);
             SetStyle(ControlStyles.OptimizedDoubleBuffer | ControlStyles.AllPaintingInWmPaint |
-                ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
-            SetStyle(ControlStyles.Selectable, isKreo);
-            TabStop = isKreo;
+                ControlStyles.UserPaint | ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+            TabStop = true;
             if (isKreo && !preview)
             {
                 specRefreshTimer = new System.Windows.Forms.Timer { Interval = 1000 };
@@ -1036,9 +1067,47 @@ internal sealed class BatteryPanel : Form
             BackColor = Background;
         }
 
+        internal bool Matches(Reading updated, float currentScale, int index)
+        {
+            return scale == currentScale && phaseOffset == index * 235 &&
+                string.Equals(row.Id, updated.Id, StringComparison.OrdinalIgnoreCase) && row.Connection == updated.Connection;
+        }
+
+        internal void UpdateReading(Reading row)
+        {
+            this.row = row;
+            if (row.Earbuds == null)
+            {
+                int fullBatteryHours = isKreo ? 60 : row.Id == "laptop" ? 6 : row.Name == SurgeUltra.DeviceName ? 20 : 24;
+                timeText = BatteryEstimates.DisplayTime(row.TimeEstimate, row.Percent, row.Charging, row.LastKnown,
+                    fullBatteryHours, row.OnExternalPower);
+            }
+            else
+            {
+                leftTimeText = BatteryEstimates.DisplayTime(row.LeftTimeEstimate, row.Earbuds.Left,
+                    row.Earbuds.LeftCharging, row.EarbudsLastKnown, 8);
+                rightTimeText = BatteryEstimates.DisplayTime(row.RightTimeEstimate, row.Earbuds.Right,
+                    row.Earbuds.RightCharging, row.EarbudsLastKnown, 8);
+            }
+            AccessibleName = row.Name + ", " + row.Connection + (row.Earbuds == null
+                ? (row.Percent.HasValue ? ", " + row.Percent.Value + "%" : "") +
+                    (row.Charging && !row.LastKnown ? ", charging" : "")
+                : ", left " + FormatLevel(row.Earbuds.Left) +
+                    (row.Earbuds.LeftCharging && !row.EarbudsLastKnown ? " charging" : "") +
+                    ", right " + FormatLevel(row.Earbuds.Right) +
+                    (row.Earbuds.RightCharging && !row.EarbudsLastKnown ? " charging" : ""));
+            UpdateAccessibleDescription();
+            Invalidate();
+        }
+
+        private void UpdateAccessibleDescription()
+        {
+            string estimate = row.Earbuds == null ? timeText : "Left: " + leftTimeText + ", right: " + rightTimeText;
+            AccessibleDescription = isKreo ? estimate + ", DPI " + dpiText + ", polling " + pollingText : estimate;
+        }
+
         internal void RestorePointerHover()
         {
-            if (!isKreo) return;
             Point pointer = PointToClient(Cursor.Position);
             if (ClientRectangle.Contains(pointer)) BeginPointerHover(pointer);
         }
@@ -1046,7 +1115,7 @@ internal sealed class BatteryPanel : Form
         protected override void OnMouseEnter(EventArgs args)
         {
             base.OnMouseEnter(args);
-            if (isKreo) BeginPointerHover(PointToClient(Cursor.Position));
+            BeginPointerHover(PointToClient(Cursor.Position));
         }
 
         private void BeginPointerHover(Point pointer)
@@ -1082,14 +1151,14 @@ internal sealed class BatteryPanel : Form
         {
             base.OnGotFocus(args);
             UpdateDockState();
-            if (isKreo) Invalidate();
+            Invalidate();
         }
 
         protected override void OnLostFocus(EventArgs args)
         {
             base.OnLostFocus(args);
             UpdateDockState();
-            if (isKreo) Invalidate();
+            Invalidate();
         }
 
         protected override void OnChangeUICues(UICuesEventArgs args)
@@ -1113,17 +1182,17 @@ internal sealed class BatteryPanel : Form
 
         private void UpdateDockState()
         {
-            if (!isKreo || !Visible || Disposing || IsDisposed) return;
+            if (!Visible || Disposing || IsDisposed) return;
             bool expand = hovered || (Focused && ShowFocusCues);
             if (expand == dockExpanded) return;
-            UpdateDpiReveal();
+            UpdateHoverAnimation();
             dockTimeFrom = dockTime;
             dockPresenceFrom = dockPresence;
             dockExpanded = expand;
-            dpiStarted = Stopwatch.GetTimestamp();
+            hoverStarted = Stopwatch.GetTimestamp();
             if (expand && !hovered) StartHoverOutline(null);
             if (animateFrames != null) animateFrames();
-            if (expand) RefreshMouseSpecs();
+            if (isKreo && expand) RefreshMouseSpecs();
             else if (specRefreshTimer != null) specRefreshTimer.Stop();
         }
 
@@ -1145,7 +1214,7 @@ internal sealed class BatteryPanel : Form
                 if (specs.PollingRateHz.HasValue) pollingText = specs.PollingRateHz.Value + " Hz";
                 if (previousDpi != dpiText || previousPolling != pollingText)
                 {
-                    AccessibleDescription = "DPI " + dpiText + ", polling " + pollingText;
+                    UpdateAccessibleDescription();
                     if (Visible && dockExpanded) Invalidate();
                 }
             }
@@ -1157,7 +1226,7 @@ internal sealed class BatteryPanel : Form
             }
         }
 
-        internal bool DpiAnimating
+        internal bool HoverAnimating
         {
             get
             {
@@ -1167,11 +1236,11 @@ internal sealed class BatteryPanel : Form
             }
         }
 
-        internal void UpdateDpiReveal()
+        internal void UpdateHoverAnimation()
         {
-            if (!DpiAnimating) return;
+            if (!HoverAnimating) return;
             long now = Stopwatch.GetTimestamp();
-            float elapsed = (float)((now - dpiStarted) * 1000.0 / Stopwatch.Frequency);
+            float elapsed = (float)((now - hoverStarted) * 1000.0 / Stopwatch.Frequency);
             float remaining = Math.Max(0, 1 - elapsed / DockReturnDuration);
             float easeOutRemaining = remaining * remaining;
             if (dockExpanded)
@@ -1208,7 +1277,7 @@ internal sealed class BatteryPanel : Form
         {
             get
             {
-                if (!isKreo || dockTime == 0) return Card;
+                if (dockTime == 0) return Card;
                 int lift = (int)Math.Round(5 * DockProgress(0, 280));
                 return Color.FromArgb(Card.R + lift, Card.G + lift, Card.B + lift);
             }
@@ -1216,23 +1285,10 @@ internal sealed class BatteryPanel : Form
 
         private int Px(int value) { return (int)Math.Round(value * scale); }
 
-        private Rectangle Bar
+        private RectangleF DockBarBounds(Rectangle rest, float dock, int edgeLeft, int edgeRight)
         {
-            get
-            {
-                Rectangle track = TrackBounds(BatteryArea, 0);
-                if (!isKreo || dockTime == 0) return track;
-                RectangleF moving = DockBarBounds(DockProgress(0, 420));
-                return Rectangle.FromLTRB((int)Math.Floor(moving.Left), (int)Math.Floor(moving.Top),
-                    (int)Math.Ceiling(moving.Right), (int)Math.Ceiling(moving.Bottom));
-            }
-        }
-
-        private RectangleF DockBarBounds(float dock)
-        {
-            Rectangle rest = TrackBounds(BatteryArea, 0);
-            float left = rest.Left * (1 - dock);
-            float right = Width - (Width - rest.Right) * (1 - dock);
+            float left = rest.Left + (edgeLeft - rest.Left) * dock;
+            float right = rest.Right + (edgeRight - rest.Right) * dock;
             float bottom = rest.Bottom + (Height - rest.Bottom) * dock;
             float height = rest.Height + (3 * scale - rest.Height) * dock;
             return new RectangleF(left, bottom - height, right - left, height);
@@ -1277,21 +1333,23 @@ internal sealed class BatteryPanel : Form
             long phase = (milliseconds + phaseOffset) % 2300;
             float position = phase < 1700 ? phase / 1700F : -1;
             dockGlow = phase / 2300F;
-            if (position == glow && !(isKreo && dockTime > 0)) return;
+            if (position == glow && dockTime == 0) return;
             glow = position;
-            if (!DpiAnimating) InvalidateBars();
+            if (!HoverAnimating) InvalidateBars();
         }
 
         internal void SetFillProgress(float progress)
         {
             if (fillProgress == progress) return;
             fillProgress = progress;
-            if (!DpiAnimating) InvalidateBars();
+            if (!HoverAnimating) InvalidateBars();
         }
 
         private void InvalidateBars()
         {
-            if (row.Earbuds == null) Invalidate(Bar);
+            if (dockTime > 0) Invalidate(new Rectangle(0, Height - (int)Math.Ceiling(3 * scale) - 1,
+                Width, (int)Math.Ceiling(3 * scale) + 1));
+            else if (row.Earbuds == null) Invalidate(TrackBounds(BatteryArea, 0));
             else
             {
                 Invalidate(EarbudBar(SideBounds(false)));
@@ -1303,9 +1361,10 @@ internal sealed class BatteryPanel : Form
         {
             var graphics = args.Graphics;
             graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            bool barOnly = row.Earbuds == null ? dockTime == 0 && Bar.Contains(args.ClipRectangle) :
+            bool barOnly = dockTime == 0 && (row.Earbuds == null ?
+                TrackBounds(BatteryArea, 0).Contains(args.ClipRectangle) :
                 EarbudBar(SideBounds(false)).Contains(args.ClipRectangle) ||
-                EarbudBar(SideBounds(true)).Contains(args.ClipRectangle);
+                EarbudBar(SideBounds(true)).Contains(args.ClipRectangle));
             if (barOnly)
             {
                 PaintBars(graphics);
@@ -1313,14 +1372,15 @@ internal sealed class BatteryPanel : Form
             }
             using (var shape = CardOutline())
             using (var brush = new SolidBrush(CardSurface))
-            using (var outline = new Pen(isKreo && Focused && ShowFocusCues ? color : Line))
+            using (var outline = new Pen(Focused && ShowFocusCues ? color : Line))
             {
                 graphics.FillPath(brush, shape);
                 graphics.DrawPath(outline, shape);
             }
             int pad = Px(13);
             int contentWidth = Width - 2 * pad;
-            bool charging = row.Charging && !row.LastKnown;
+            bool charging = row.Earbuds == null ? row.Charging && !row.LastKnown :
+                !row.EarbudsLastKnown && (row.Earbuds.LeftCharging || row.Earbuds.RightCharging);
             const string chargingLabel = "Charging";
             var measureBounds = new Size(contentWidth, Px(20));
             const TextFormatFlags measureFlags = TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine;
@@ -1347,16 +1407,65 @@ internal sealed class BatteryPanel : Form
                 PaintEarbud(graphics, SideBounds(true), "R", row.Earbuds.Right, row.Earbuds.RightCharging);
             }
             PaintBars(graphics);
-            if (isKreo && dockTime > 50)
+            if (dockTime > 0) PaintHoverOutline(graphics);
+            if (dockTime > 50)
             {
                 Rectangle area = BatteryArea;
-                PaintDockSpecs(graphics,
-                    Rectangle.FromLTRB(area.Left, area.Top, LevelBounds(area).Left - Px(7), area.Bottom));
+                if (row.Earbuds == null)
+                {
+                    Rectangle dock = TrackBounds(area, 0);
+                    dock.Y = area.Top;
+                    dock.Height = area.Height;
+                    if (isKreo)
+                    {
+                        int timeWidth = Math.Min(dock.Width,
+                            TextRenderer.MeasureText(graphics, timeText, detailFont, measureBounds, measureFlags).Width + Px(8));
+                        var timeArea = new Rectangle(dock.Right - timeWidth, dock.Top, timeWidth, dock.Height);
+                        PaintDockSpecs(graphics, Rectangle.FromLTRB(dock.Left, dock.Top, timeArea.Left - Px(5), dock.Bottom));
+                        dock = timeArea;
+                    }
+                    PaintTime(graphics, dock, timeText, charging, isKreo ? 95 : 50, isKreo);
+                }
+                else
+                {
+                    PaintEarbudTime(graphics, SideBounds(false), leftTimeText, row.Earbuds.LeftCharging, 50);
+                    PaintEarbudTime(graphics, SideBounds(true), rightTimeText, row.Earbuds.RightCharging, 95);
+                }
             }
+        }
+
+        private void PaintEarbudTime(Graphics graphics, Rectangle side, string time, bool charging, float delay)
+        {
+            var bounds = Rectangle.FromLTRB(side.Left + Px(28), side.Top, LevelBounds(side).Left, side.Bottom);
+            PaintTime(graphics, bounds, time, charging && !row.EarbudsLastKnown, delay);
+        }
+
+        private void PaintTime(Graphics graphics, Rectangle bounds, string time, bool charging, float delay,
+            bool rightAligned = false)
+        {
+            if (bounds.Width <= 0) return;
+            var saved = graphics.Save();
+            try
+            {
+                graphics.SetClip(bounds, CombineMode.Intersect);
+                using (var format = new StringFormat(StringFormat.GenericTypographic)
+                {
+                    Alignment = rightAligned ? StringAlignment.Far : StringAlignment.Near,
+                    LineAlignment = StringAlignment.Center,
+                    Trimming = StringTrimming.EllipsisCharacter,
+                    FormatFlags = StringFormatFlags.NoWrap
+                })
+                using (var brush = new SolidBrush(Color.FromArgb((int)(255 * DockProgress(delay + 10, 260)),
+                    charging ? color : TextColor)))
+                    graphics.DrawString(time, detailFont, brush,
+                        new RectangleF(bounds.Left, bounds.Top + DockSlide(delay), bounds.Width, bounds.Height), format);
+            }
+            finally { graphics.Restore(saved); }
         }
 
         private void PaintDockSpecs(Graphics graphics, Rectangle bounds)
         {
+            if (bounds.Width <= 0) return;
             var saved = graphics.Save();
             try
             {
@@ -1367,13 +1476,15 @@ internal sealed class BatteryPanel : Form
                     FormatFlags = StringFormatFlags.NoWrap | StringFormatFlags.MeasureTrailingSpaces
                 })
                 {
-                    float next = bounds.Left + Math.Min(Px(101), bounds.Width / 2F);
-                    PaintDockSpec(graphics, bounds, bounds.Left, next - Px(8), "DPI", dpiText, 50, format);
+                    float dpiWidth = graphics.MeasureString("DPI", detailFont, PointF.Empty, format).Width +
+                        graphics.MeasureString(dpiText, levelFont, PointF.Empty, format).Width + Px(14);
+                    float next = bounds.Left + Math.Min(dpiWidth, bounds.Width / 2F);
+                    PaintDockSpec(graphics, bounds, bounds.Left, next - Px(4), "DPI", dpiText, 50, format);
                     int dividerAlpha = (int)(36 * DockProgress(85, 260));
                     float dividerTop = bounds.Top + (bounds.Height - Px(12)) / 2F + DockSlide(75);
                     using (var divider = new Pen(Color.FromArgb(dividerAlpha, Color.White)))
                         graphics.DrawLine(divider, next, dividerTop, next, dividerTop + Px(12));
-                    PaintDockSpec(graphics, bounds, next + Px(11), bounds.Right, "POLLING", pollingText, 95, format);
+                    PaintDockSpec(graphics, bounds, next + Px(6), bounds.Right, "POLLING", pollingText, 95, format);
                 }
             }
             finally { graphics.Restore(saved); }
@@ -1425,6 +1536,7 @@ internal sealed class BatteryPanel : Form
 
         private void PaintEarbud(Graphics graphics, Rectangle side, string label, int? percent, bool charging)
         {
+            Color badgeColor = charging && !row.EarbudsLastKnown ? color : TextColor;
             int diameter = Px(20);
             var badge = new Rectangle(side.Left, side.Top + (side.Height - diameter) / 2, diameter, diameter);
             using (var fill = new SolidBrush(Background))
@@ -1433,7 +1545,7 @@ internal sealed class BatteryPanel : Form
                 graphics.FillEllipse(fill, badge);
                 graphics.DrawEllipse(outline, badge);
             }
-            TextRenderer.DrawText(graphics, label, detailFont, badge, TextColor, TextFlags | TextFormatFlags.HorizontalCenter);
+            TextRenderer.DrawText(graphics, label, detailFont, badge, badgeColor, TextFlags | TextFormatFlags.HorizontalCenter);
             PaintLevel(graphics, LevelBounds(side), percent);
         }
 
@@ -1445,7 +1557,7 @@ internal sealed class BatteryPanel : Form
 
         private void PaintBars(Graphics graphics)
         {
-            if (isKreo && dockTime > 0)
+            if (dockTime > 0)
             {
                 float dock = DockProgress(0, 420);
                 using (var outline = CardOutline())
@@ -1454,15 +1566,23 @@ internal sealed class BatteryPanel : Form
                     try
                     {
                         graphics.SetClip(outline, CombineMode.Intersect);
-                        PaintBar(graphics, DockBarBounds(dock), row.Percent, dock);
+                        if (row.Earbuds == null)
+                            PaintBar(graphics, DockBarBounds(TrackBounds(BatteryArea, 0), dock, 0, Width), row.Percent, dock);
+                        else
+                        {
+                            int middle = Width / 2;
+                            PaintBar(graphics, DockBarBounds(EarbudBar(SideBounds(false)), dock, 0, middle - Px(2)),
+                                row.Earbuds.Left, dock);
+                            PaintBar(graphics, DockBarBounds(EarbudBar(SideBounds(true)), dock, middle + Px(2), Width),
+                                row.Earbuds.Right, dock);
+                        }
                     }
                     finally { graphics.Restore(saved); }
-                    PaintHoverOutline(graphics);
                 }
                 return;
             }
             if (row.Earbuds == null)
-                PaintBar(graphics, Bar, row.Percent);
+                PaintBar(graphics, TrackBounds(BatteryArea, 0), row.Percent);
             else
             {
                 PaintBar(graphics, EarbudBar(SideBounds(false)), row.Earbuds.Left);

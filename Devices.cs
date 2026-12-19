@@ -19,9 +19,10 @@ internal sealed class Reading
 {
     internal string Id, Name, Connection, Status;
     internal int? Percent;
-    internal bool Charging, LastKnown;
+    internal bool Charging, LastKnown, OnExternalPower;
     internal EarbudBattery Earbuds;
     internal bool EarbudsLastKnown;
+    internal string TimeEstimate, LeftTimeEstimate, RightTimeEstimate;
 
     internal IEnumerable<Reading> DisplayRows()
     {
@@ -229,6 +230,7 @@ internal sealed class DeviceReader
         {
             var laptop = Make("laptop", "Laptop battery", "System", (int)Math.Round(100 * power.BatteryLifePercent), "");
             laptop.Charging = (power.BatteryChargeStatus & BatteryChargeStatus.Charging) != 0;
+            laptop.OnExternalPower = power.PowerLineStatus == PowerLineStatus.Online;
             rows[laptop.Id] = laptop;
         }
         else rows.Remove("laptop");
