@@ -13,7 +13,7 @@ if ($LASTEXITCODE -eq 0) { .\bin\BatEye.exe }
 
 The build uses the .NET Framework C# compiler and Windows Runtime metadata included with Windows. BatEye runs without installation or administrator privileges. To run an existing build, double-click `bin\BatEye.exe` in File Explorer.
 
-Click the capsule in the Windows notification area to open the panel. If it’s tucked under the taskbar’s up arrow, you can drag it into the notification area. Press **Esc** to hide the panel. Right-click the capsule and choose **Exit** before rebuilding the tray app.
+Press **Ctrl + Shift + X** while BatEye is running, or click the capsule in the Windows notification area, to open the panel. If it’s tucked under the taskbar’s up arrow, you can drag it into the notification area. Press **Esc** to hide the panel. Right-click the capsule and choose **Exit** before rebuilding the tray app.
 
 To try the interface with sample data, run:
 
@@ -22,6 +22,18 @@ To try the interface with sample data, run:
 ```
 
 The preview can run alongside the tray app. Close the preview window before rebuilding it.
+
+## Wheel shortcuts
+
+Select **?** in the battery panel to see the wheel shortcuts. Press **Esc** to close the list and return focus to **?**.
+
+| Hold while scrolling | Action |
+| --- | --- |
+| Left Shift | Adjust the default output volume by two percentage points per wheel notch |
+| Alt | Adjust brightness on the built-in display |
+| Alt + Shift | Open Audio output and scroll through the connected playback devices. Release either modifier to select the highlighted device and dismiss the window |
+
+BatEye requests the native Windows indicators for volume and brightness. Brightness requires a display that exposes Windows brightness controls. The Audio output footer shows the current Windows playback device while you browse.
 
 ## Supported devices
 
@@ -35,20 +47,23 @@ The preview can run alongside the tray app. Close the preview window before rebu
 
 The Chimera V2 reports voltage. BatEye uses the model’s calibration to convert it to a percentage. The Kreo desktop app smooths its readings over time, so the two displays can temporarily differ. The Surge Ultra reports battery in steps of 25%, 50%, 75%, and 100%. It may buzz when the companion connection opens.
 
-## Tray colors and alerts
+## Battery colors and alerts
 
-| Lowest current reading | Capsule |
+Each device percentage is colored by its own level, including separate left and right earbud readings. The tray capsule uses the lowest current level.
+
+| Battery level | Color |
 | --- | --- |
-| 50% or above | Blue |
-| 30–49% | Yellow |
+| Above 50% | Blue |
+| 30–50% | Yellow |
 | Below 30% | Red |
-| No current readings | Gray |
+
+The tray capsule is gray when there are no current readings.
 
 A current reading below 30% also adds a red button to the Windows taskbar. Click it to open the panel. The button disappears when no current reading is below 30%.
 
 BatEye scans every 60 seconds while it’s running and checks newly connected supported devices sooner. If a device temporarily misses a read, its card keeps the last known value and animates the bar while waiting for a fresh reading. Last known values are excluded from alerts. A dash means a level has yet to be reported.
 
-Hover over a device card to see its estimated time remaining. Discharge estimates marked `~` use a starting assumption until BatEye sees enough battery level changes. Devices that report charging show their charging state in the card color and reveal the estimated time to full once BatEye has measured their charging rate. Each earbud learns its own rates, and hovering over the earbuds card shows both times. BatEye keeps learned rates while the tray app is running.
+Hover over a device card to see its estimated time remaining. Discharge estimates marked `~` use a starting assumption until BatEye sees enough battery level changes. A glowing bolt in the card color indicates charging. The card reveals the estimated time to full once BatEye has measured the charging rate. Each earbud learns its own rates, and hovering over the earbuds card shows both times. BatEye keeps learned rates while the tray app is running.
 
 ## Project structure
 
