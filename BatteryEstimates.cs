@@ -4,6 +4,7 @@ using System.Linq;
 
 internal sealed class BatteryEstimates
 {
+    private const int DefaultFullChargeMinutes = 120, EarbudFullChargeMinutes = 60;
     private readonly Dictionary<string, History> histories =
         new Dictionary<string, History>(StringComparer.OrdinalIgnoreCase);
 
@@ -13,19 +14,24 @@ internal sealed class BatteryEstimates
         {
             string key = row.Id + "\n" + row.Connection + "\n";
             if (row.Earbuds == null)
-                row.TimeEstimate = Observe(key, row.Percent, row.Charging, row.LastKnown, row.OnExternalPower, now);
+            {
+                int fullBatteryHours = row.Id == DeviceReader.KreoId ? 60 : row.Id == "laptop" ? 6
+                    : row.Name == SurgeUltra.DeviceName ? 20 : 24;
+                row.TimeEstimate = Observe(key, row.Percent, row.Charging, row.LastKnown,
+                    row.OnExternalPower, fullBatteryHours, DefaultFullChargeMinutes, now);
+            }
             else
             {
                 row.LeftTimeEstimate = Observe(key + "L", row.Earbuds.Left, row.Earbuds.LeftCharging,
-                    row.EarbudsLastKnown, false, now);
+                    row.EarbudsLastKnown, false, 8, EarbudFullChargeMinutes, now);
                 row.RightTimeEstimate = Observe(key + "R", row.Earbuds.Right, row.Earbuds.RightCharging,
-                    row.EarbudsLastKnown, false, now);
+                    row.EarbudsLastKnown, false, 8, EarbudFullChargeMinutes, now);
             }
         }
         foreach (string key in histories.Keys.ToArray())
         {
             History history = histories[key];
-            if (now - history.LastSeen > TimeSpan.FromDays(7)) histories.Remove(key);
+            if (now - history.LastPresent > TimeSpan.FromDays(7)) histories.Remove(key);
             else if (history.LastSeen != now) history.EndRun();
         }
     }
@@ -45,29 +51,39 @@ internal sealed class BatteryEstimates
         }
     }
 
-    private string Observe(string key, int? percent, bool charging, bool stale, bool externalPower, TimeSpan now)
+    private string Observe(string key, int? percent, bool charging, bool stale, bool externalPower,
+        int fullDischargeHours, int fullChargeMinutes, TimeSpan now)
     {
-        if (stale || !percent.HasValue || percent.Value < 0 || percent.Value > 100 || (externalPower && !charging))
-            return null;
-
         History history;
-        if (!histories.TryGetValue(key, out history))
-            histories.Add(key, history = new History());
-        double rate = history.Record(percent.Value, charging, now);
-        if (rate <= 0) return null;
-        return FormatDuration((charging ? 100 - percent.Value : percent.Value) / rate)
-            + (charging ? " to full" : " left");
-    }
+        histories.TryGetValue(key, out history);
+        if (stale || !percent.HasValue || percent.Value < 0 || percent.Value > 100)
+        {
+            if (history == null) return null;
+            history.LastPresent = now;
+            history.EndRun();
+            return history.LastDisplayTime;
+        }
 
-    internal static string DisplayTime(string measured, int? percent, bool charging, bool stale,
-        int fallbackHours, bool externalPower = false)
-    {
-        if (stale || !percent.HasValue) return "Unavailable";
-        if (charging && percent.Value == 100) return "Fully charged";
-        if (measured != null) return measured;
-        if (charging) return "Learning rate";
-        if (externalPower) return "Plugged in";
-        return "~" + FormatDuration(percent.Value * fallbackHours * .6) + " left";
+        if (history == null)
+            histories.Add(key, history = new History());
+        history.LastPresent = now;
+        if (externalPower && !charging)
+        {
+            history.EndRun();
+            history.LastSeen = now;
+            return history.LastDisplayTime = "Plugged in";
+        }
+
+        double rate = history.Record(percent.Value, charging, now);
+        if (charging && percent.Value == 100)
+            return history.LastDisplayTime = "Fully charged";
+        if (rate > 0)
+            return history.LastDisplayTime = FormatDuration((charging ? 100 - percent.Value : percent.Value) / rate)
+                + (charging ? " to full" : " left");
+        if (charging)
+            return history.LastDisplayTime = "~" + FormatDuration((100 - percent.Value) * fullChargeMinutes / 100.0)
+                + " to full";
+        return history.LastDisplayTime = "~" + FormatDuration(percent.Value * fullDischargeHours * .6) + " left";
     }
 
     private static string FormatDuration(double minutes)
@@ -91,7 +107,9 @@ internal sealed class BatteryEstimates
         private bool active, charging;
         private int furthestLevel;
 
-        internal TimeSpan LastSeen { get; private set; }
+        internal TimeSpan LastSeen { get; set; }
+        internal TimeSpan LastPresent;
+        internal string LastDisplayTime;
 
         internal void EndRun()
         {

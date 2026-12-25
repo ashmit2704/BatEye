@@ -26,6 +26,11 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        if (args.Length == 2 && args[0] == "--fps-trace")
+        {
+            ElevatedFrameTrace.Serve(args[1]);
+            return;
+        }
         if (args.Contains("--preview"))
         {
             Application.EnableVisualStyles();
@@ -103,7 +108,7 @@ internal sealed class TrayApp : ApplicationContext
     private bool busy, discoveryBusy, batteryPending, suspended, exiting;
     private int topologyVersion;
     private long nextScan;
-    private BatteryBand band;
+    private bool criticalShown;
     private List<Reading> displayed = new List<Reading>();
 
     internal TrayApp()
@@ -185,6 +190,7 @@ internal sealed class TrayApp : ApplicationContext
         }
         catch (System.Runtime.InteropServices.COMException) { }
         catch (UnauthorizedAccessException) { }
+        catch (System.IO.FileNotFoundException) { }
         catch (Exception error)
         {
             if (error.HResult != unchecked((int)0x80070490)) throw;
@@ -274,8 +280,8 @@ internal sealed class TrayApp : ApplicationContext
     {
         UpdateSurgeBattery(rows);
         displayed = rows;
-        panel.UpdateRows(rows);
         UpdateIndicator(rows);
+        panel.UpdateRows(rows);
     }
 
     private void UpdateSurgeBattery(List<Reading> rows)
@@ -326,7 +332,8 @@ internal sealed class TrayApp : ApplicationContext
             {
                 panel.SetBusy(false);
                 int remaining = (int)Math.Max(1, PollMilliseconds - elapsed.ElapsedMilliseconds);
-                if (!suspended) Schedule(batteryPending ? Math.Min(remaining, 200) : remaining);
+                if (!suspended)
+                    Schedule(batteryPending || version != topologyVersion ? Math.Min(remaining, 200) : remaining);
                 batteryPending = false;
             }
         }
@@ -334,20 +341,22 @@ internal sealed class TrayApp : ApplicationContext
 
     private void UpdateIndicator(IEnumerable<Reading> devices)
     {
-        Reading lowest = BatteryCapsule.Lowest(devices);
-        BatteryBand updated = BatteryCapsule.Band(lowest == null ? null : lowest.Percent);
-        tray.Text = lowest == null ? Program.AppName
-            : ShortTooltip(Program.AppName + " · " + lowest.Percent + "% · " + lowest.Name);
-        if (updated == BatteryBand.Critical)
+        var rows = devices.SelectMany(row => row.DisplayRows()).ToList();
+        Reading lowest = BatteryCapsule.Lowest(rows);
+        Reading tooltip = BatteryCapsule.Lowest(rows, includeLastKnown: true);
+        tray.Icon = icons[BatteryCapsule.Band(tooltip == null ? null : tooltip.Percent)];
+        tray.Text = tooltip == null ? Program.AppName
+            : ShortTooltip(tooltip.Percent + "% · " + tooltip.Name + (tooltip.LastKnown ? " (last known)" : ""));
+        bool critical = lowest != null && BatteryCapsule.Band(lowest.Percent) == BatteryBand.Critical;
+        if (critical)
         {
             criticalWindow.Text = Program.AppName + " · " + lowest.Name + " " + lowest.Percent + "%";
-            if (band != updated) criticalWindow.ShowMinimized();
+            if (!criticalShown) criticalWindow.ShowMinimized();
         }
-        else if (band == BatteryBand.Critical)
+        else if (criticalShown)
             criticalWindow.Hide();
 
-        if (band != updated) tray.Icon = icons[updated];
-        band = updated;
+        criticalShown = critical;
     }
 
     private static string ShortTooltip(string text)
@@ -405,11 +414,13 @@ internal enum BatteryBand { Unknown, Normal, Warning, Critical }
 
 internal static class BatteryCapsule
 {
-    internal static Reading Lowest(IEnumerable<Reading> devices)
+    internal static Reading Lowest(IEnumerable<Reading> devices, bool includeLastKnown = false)
     {
         Reading lowest = null;
         foreach (Reading device in devices)
-            if (device.Percent.HasValue && !device.LastKnown && (lowest == null || device.Percent < lowest.Percent))
+            if (device.Percent.HasValue && (includeLastKnown || !device.LastKnown)
+                && (lowest == null || device.Percent < lowest.Percent
+                    || (device.Percent == lowest.Percent && lowest.LastKnown && !device.LastKnown)))
                 lowest = device;
         return lowest;
     }
@@ -556,6 +567,9 @@ internal sealed class BatteryPanel : Form
     private readonly Panel cards;
     private readonly ShortcutsButton shortcutsButton;
     private readonly ShortcutsPopover shortcuts;
+    private readonly FpsButton fpsButton;
+    private readonly FpsOverlay fpsOverlay;
+    private readonly HeaderToolTip headerToolTip;
     private readonly System.Windows.Forms.Timer glowTimer;
     private readonly Stopwatch glowClock = new Stopwatch();
     private bool animationFramesRunning, fillOnFirstRows;
@@ -571,10 +585,10 @@ internal sealed class BatteryPanel : Form
     private Rectangle workArea;
     private Screen screen;
     private IntPtr deviceNotifications;
-    private bool openHotKeyRegistered;
+    private bool openHotKeyRegistered, fpsHotKeyRegistered;
     private int page, pageSize = 5;
     private const int MarginSize = 20, RowHeight = 62, Gap = 8;
-    private const int OpenHotKeyId = 1;
+    private const int OpenHotKeyId = 1, FpsHotKeyId = 2;
     internal event Action HardwareChanged;
     internal event Action Suspending;
     internal event Action Resumed;
@@ -602,15 +616,25 @@ internal sealed class BatteryPanel : Form
         previousPage.AccessibleName = "Previous devices";
         nextPage.AccessibleName = "More devices";
         cards = new Panel();
+        fpsOverlay = new FpsOverlay(preview);
+        fpsButton = new FpsButton();
+        fpsButton.Click += (sender, args) => ToggleFps();
         shortcutsButton = new ShortcutsButton();
-        shortcuts = new ShortcutsPopover(cards, shortcutsButton);
+        headerToolTip = new HeaderToolTip(AnimateFrames);
+        headerToolTip.Attach(fpsButton, "FPS");
+        headerToolTip.Attach(shortcutsButton, "Help");
+        headerToolTip.Attach(close, "Close");
+        shortcuts = new ShortcutsPopover(cards, shortcutsButton, CheckPanelFocus, AnimateFrames);
         shortcutsButton.Click += (sender, args) => shortcuts.SetOpen(!shortcuts.IsOpen, true);
-        Controls.AddRange(new Control[] { title, shortcutsButton, close, cards, footer, previousPage, nextPage, shortcuts });
+        Controls.AddRange(new Control[] { title, fpsButton, shortcutsButton, close, cards, footer, previousPage,
+            nextPage, shortcuts });
         Deactivate += (sender, args) =>
         {
-            if (preview) shortcuts.SetOpen(false, false);
-            else Hide();
+            headerToolTip.Dismiss();
+            CheckPanelFocus();
         };
+        VisibleChanged += (sender, args) => { if (!Visible) headerToolTip.Dismiss(); };
+        LocationChanged += (sender, args) => headerToolTip.Dismiss();
         MouseWheel += (sender, args) => { if (args.Delta != 0) ChangePage(args.Delta < 0 ? 1 : -1); };
         glowTimer = new System.Windows.Forms.Timer { Interval = 40 };
         glowTimer.Tick += (sender, args) =>
@@ -631,8 +655,24 @@ internal sealed class BatteryPanel : Form
         else Hide();
     }
 
+    private void CheckPanelFocus()
+    {
+        if (!IsHandleCreated || IsDisposed) return;
+        BeginInvoke((Action)(() =>
+        {
+            if (IsDisposed || !Visible || ContainsFocus || shortcuts.WindowHasFocus) return;
+            if (preview) shortcuts.SetOpen(false, false);
+            else Hide();
+        }));
+    }
+
     protected override bool ProcessCmdKey(ref Message message, Keys keyData)
     {
+        if (!fpsHotKeyRegistered && keyData == (Keys.Control | Keys.Shift | Keys.F))
+        {
+            ToggleFps();
+            return true;
+        }
         if ((keyData & Keys.KeyCode) != Keys.Escape) return base.ProcessCmdKey(ref message, keyData);
         if (shortcuts.IsOpen) shortcuts.SetOpen(false, true);
         else Dismiss();
@@ -651,6 +691,7 @@ internal sealed class BatteryPanel : Form
 
     internal void Present(Point anchor)
     {
+        fpsOverlay.RememberForeground();
         screen = Screen.FromPoint(anchor);
         workArea = screen.WorkingArea;
         scale = MonitorScale(anchor);
@@ -719,7 +760,6 @@ internal sealed class BatteryPanel : Form
         int cardsHeight = Pixels(Math.Max(1, shown) * (RowHeight + Gap) - Gap);
         bool showFooter = PageCount > 1;
         int height = Pixels(showFooter ? 106 : 76) + cardsHeight;
-        height = Math.Max(height, Math.Min(workArea.Height, Pixels(ShortcutsPopover.MinimumPanelHeight)));
         bool trayOnLeft = workArea.Left > screen.Bounds.Left;
         bool trayOnTop = workArea.Top > screen.Bounds.Top;
         int left = trayOnLeft ? workArea.Left + Pixels(8) : workArea.Right - width - Pixels(8);
@@ -729,9 +769,10 @@ internal sealed class BatteryPanel : Form
             Region = new Region(outline);
         int headingTop = Pixels(15);
         int headingHeight = Pixels(30);
-        title.SetBounds(margin, headingTop, Math.Max(0, contentWidth - Pixels(72)), headingHeight);
         close.SetBounds(width - margin - headingHeight, headingTop, headingHeight, headingHeight);
         shortcutsButton.SetBounds(close.Left - Pixels(33), headingTop, headingHeight, headingHeight);
+        fpsButton.SetBounds(shortcutsButton.Left - Pixels(33), headingTop, headingHeight, headingHeight);
+        title.SetBounds(margin, headingTop, Math.Max(0, fpsButton.Left - margin - Pixels(8)), headingHeight);
         cards.SetBounds(margin, Pixels(56), contentWidth, cardsHeight);
         int footerTop = cards.Bottom + Pixels(7);
         footer.SetBounds(margin, footerTop, contentWidth - (PageCount > 1 ? Pixels(65) : 0), Pixels(26));
@@ -780,7 +821,7 @@ internal sealed class BatteryPanel : Form
                 if (Visible) card.RestorePointerHover();
             }
         }
-        shortcuts.Arrange(ClientSize, scale, displayRefreshRate);
+        shortcuts.Arrange(this, workArea, scale);
         ResumeLayout();
         SetGlowState();
         Invalidate();
@@ -814,6 +855,15 @@ internal sealed class BatteryPanel : Form
         return 1 - remaining * remaining * remaining;
     }
 
+    private void ToggleFps()
+    {
+        bool active = !fpsOverlay.Running;
+        if (active) fpsOverlay.Start();
+        else fpsOverlay.Stop();
+        fpsButton.SetActive(active);
+        AnimateFrames();
+    }
+
     private async void AnimateFrames()
     {
         if (animationFramesRunning || !Visible || IsDisposed) return;
@@ -827,6 +877,10 @@ internal sealed class BatteryPanel : Form
                 {
                     float fillProgress = OpeningFillProgress();
                     bool moving = fillProgress < 1;
+                    moving |= shortcutsButton.AdvanceAnimation();
+                    moving |= shortcuts.AdvanceAnimation();
+                    moving |= fpsButton.AdvanceAnimation();
+                    moving |= headerToolTip.AdvanceAnimation();
                     foreach (BatteryCard card in cards.Controls.OfType<BatteryCard>())
                     {
                         card.SetFillProgress(fillProgress);
@@ -923,6 +977,9 @@ internal sealed class BatteryPanel : Form
     {
         if (disposing) VisibleChanged -= OnGlowVisibilityChanged;
         if (disposing) glowTimer.Dispose();
+        if (disposing) shortcuts.Dispose();
+        if (disposing) headerToolTip.Dispose();
+        if (disposing) fpsOverlay.Dispose();
         base.Dispose(disposing);
         if (disposing)
         {
@@ -938,6 +995,11 @@ internal sealed class BatteryPanel : Form
         {
             var open = OpenShortcutPressed;
             if (open != null) open();
+            return;
+        }
+        if (message.Msg == HotKey && message.WParam.ToInt64() == FpsHotKeyId)
+        {
+            ToggleFps();
             return;
         }
         base.WndProc(ref message);
@@ -972,6 +1034,7 @@ internal sealed class BatteryPanel : Form
         if (preview) return;
         const uint ModControl = 0x0002, ModShift = 0x0004, ModNoRepeat = 0x4000;
         openHotKeyRegistered = RegisterHotKey(Handle, OpenHotKeyId, ModControl | ModShift | ModNoRepeat, (uint)Keys.X);
+        fpsHotKeyRegistered = RegisterHotKey(Handle, FpsHotKeyId, ModControl | ModShift | ModNoRepeat, (uint)Keys.F);
         var filter = new DeviceInterfaceFilter {
             Size = Marshal.SizeOf(typeof(DeviceInterfaceFilter)), Type = 5, Class = DeviceReader.HidInterfaceClass
         };
@@ -984,6 +1047,11 @@ internal sealed class BatteryPanel : Form
         {
             UnregisterHotKey(Handle, OpenHotKeyId);
             openHotKeyRegistered = false;
+        }
+        if (fpsHotKeyRegistered)
+        {
+            UnregisterHotKey(Handle, FpsHotKeyId);
+            fpsHotKeyRegistered = false;
         }
         if (deviceNotifications != IntPtr.Zero)
         {
@@ -1001,6 +1069,7 @@ internal sealed class BatteryPanel : Form
         if (length < NameOffset + 2 || length > 65536) return false;
         string path = Marshal.PtrToStringUni(IntPtr.Add(data, NameOffset), (length - NameOffset) / 2);
         return DeviceReader.HasInterface(path, DeviceReader.KreoInterface)
+            || DeviceReader.HasInterface(path, DeviceReader.AulaInterface)
             || DeviceReader.HasInterface(path, DeviceReader.SurgeInterface);
     }
 
@@ -1039,6 +1108,146 @@ internal sealed class BatteryPanel : Form
     private static extern IntPtr MonitorFromPoint(Point point, uint flags);
     [System.Runtime.InteropServices.DllImport("shcore.dll")]
     private static extern int GetDpiForMonitor(IntPtr monitor, int type, out uint dpiX, out uint dpiY);
+
+    private sealed class HeaderToolTip : Form
+    {
+        private const uint NoSize = 0x0001, NoMove = 0x0002, NoZOrder = 0x0004, NoActivate = 0x0010;
+        private const uint ShowWindow = 0x0040, HideWindow = 0x0080;
+        private const int PopMilliseconds = 180;
+        private const double StartOpacity = .12, SettledOpacity = .98;
+        private const TextFormatFlags LabelFormat = TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine |
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter;
+        private readonly System.Windows.Forms.Timer delay = new System.Windows.Forms.Timer { Interval = 400 };
+        private readonly Action animateFrames;
+        private readonly Stopwatch motion = new Stopwatch();
+        private Control anchor;
+        private string caption;
+        private Font captionFont;
+        private float scale;
+        private bool shown;
+        private int settledTop, rise;
+
+        internal HeaderToolTip(Action animateFrames)
+        {
+            this.animateFrames = animateFrames;
+            AutoScaleMode = AutoScaleMode.None;
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            Enabled = false;
+            BackColor = Color.FromArgb(36, 36, 41);
+            DoubleBuffered = true;
+            delay.Tick += (sender, args) =>
+            {
+                delay.Stop();
+                if (anchor != null && anchor.Visible && anchor.ClientRectangle.Contains(anchor.PointToClient(Cursor.Position)))
+                    ShowLabel(anchor.RectangleToScreen(anchor.ClientRectangle));
+            };
+        }
+
+        internal void Attach(Control button, string label)
+        {
+            button.MouseEnter += (sender, args) =>
+            {
+                Dismiss();
+                anchor = button;
+                caption = label;
+                delay.Start();
+            };
+            button.MouseLeave += (sender, args) => { if (anchor == button) Dismiss(); };
+            button.MouseDown += (sender, args) => Dismiss();
+        }
+
+        internal void Dismiss()
+        {
+            if (IsDisposed) return;
+            delay.Stop();
+            motion.Reset();
+            anchor = null;
+            if (!shown) return;
+            SetWindowPos(Handle, IntPtr.Zero, 0, 0, 0, 0, NoMove | NoSize | NoZOrder | NoActivate | HideWindow);
+            shown = false;
+        }
+
+        private void ShowLabel(Rectangle button)
+        {
+            float buttonScale = MonitorScale(button.Location);
+            if (captionFont == null || scale != buttonScale)
+            {
+                if (captionFont != null) captionFont.Dispose();
+                scale = buttonScale;
+                captionFont = new Font("Segoe UI", 12 * scale, GraphicsUnit.Pixel);
+            }
+
+            var display = Screen.FromRectangle(button).Bounds;
+            var textSize = TextRenderer.MeasureText(caption, captionFont, Size.Empty, LabelFormat);
+            int width = Math.Min(display.Width, textSize.Width + (int)Math.Round(16 * scale));
+            int available = button.Top - display.Top;
+            rise = Math.Min((int)Math.Round(8 * scale), Math.Max(0, available - textSize.Height));
+            int height = Math.Min((int)Math.Round(28 * scale), available - rise);
+            if (height < textSize.Height) return;
+            int x = Math.Max(display.Left, Math.Min(button.Left + (button.Width - width) / 2, display.Right - width));
+            settledTop = button.Top - height - rise;
+            Opacity = StartOpacity;
+            Bounds = new Rectangle(x, settledTop + rise, width, height);
+            using (var outline = RoundedPath(new RectangleF(0, 0, Width, Height), 6 * scale))
+                Region = new Region(outline);
+            Invalidate();
+            shown = SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, NoMove | NoSize | NoActivate | ShowWindow);
+            if (shown)
+            {
+                motion.Restart();
+                animateFrames();
+            }
+        }
+
+        internal bool AdvanceAnimation()
+        {
+            if (!motion.IsRunning) return false;
+            double remaining = Math.Max(0, 1 - motion.Elapsed.TotalMilliseconds / PopMilliseconds);
+            double eased = 1 - remaining * remaining * remaining;
+            int top = settledTop + (int)Math.Round((1 - eased) * rise);
+            if (Top != top)
+                SetWindowPos(Handle, IntPtr.Zero, Left, top, 0, 0, NoSize | NoZOrder | NoActivate);
+            Opacity = StartOpacity + (SettledOpacity - StartOpacity) * eased;
+            if (remaining == 0) motion.Stop();
+            return motion.IsRunning;
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var parameters = base.CreateParams;
+                const int ToolWindow = 0x0080, NoActivateStyle = 0x08000000;
+                parameters.ExStyle |= ToolWindow | NoActivateStyle;
+                return parameters;
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs args)
+        {
+            if (captionFont == null) return;
+            args.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (var outline = RoundedPath(new RectangleF(.5F, .5F, Width - 1, Height - 1), 6 * scale))
+            using (var pen = new Pen(Line))
+                args.Graphics.DrawPath(pen, outline);
+            TextRenderer.DrawText(args.Graphics, caption, captionFont, ClientRectangle, TextColor, LabelFormat);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                delay.Dispose();
+                if (captionFont != null) captionFont.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
+    }
 
     private sealed class CloseButton : Button
     {
@@ -1134,19 +1343,9 @@ internal sealed class BatteryPanel : Form
         internal void UpdateReading(Reading row)
         {
             this.row = row;
-            if (row.Earbuds == null)
-            {
-                int fullBatteryHours = isKreo ? 60 : row.Id == "laptop" ? 6 : row.Name == SurgeUltra.DeviceName ? 20 : 24;
-                timeText = BatteryEstimates.DisplayTime(row.TimeEstimate, row.Percent, row.Charging, row.LastKnown,
-                    fullBatteryHours, row.OnExternalPower);
-            }
-            else
-            {
-                leftTimeText = BatteryEstimates.DisplayTime(row.LeftTimeEstimate, row.Earbuds.Left,
-                    row.Earbuds.LeftCharging, row.EarbudsLastKnown, 8);
-                rightTimeText = BatteryEstimates.DisplayTime(row.RightTimeEstimate, row.Earbuds.Right,
-                    row.Earbuds.RightCharging, row.EarbudsLastKnown, 8);
-            }
+            timeText = row.TimeEstimate;
+            leftTimeText = row.LeftTimeEstimate;
+            rightTimeText = row.RightTimeEstimate;
             AccessibleName = row.Name + ", " + row.Connection + (row.Earbuds == null
                 ? (row.Percent.HasValue ? ", " + row.Percent.Value + "%" : "") +
                     (row.Charging && !row.LastKnown ? ", charging" : "")
@@ -1160,8 +1359,13 @@ internal sealed class BatteryPanel : Form
 
         private void UpdateAccessibleDescription()
         {
-            string estimate = row.Earbuds == null ? timeText : "Left: " + leftTimeText + ", right: " + rightTimeText;
-            AccessibleDescription = isKreo ? estimate + ", DPI " + dpiText + ", polling " + pollingText : estimate;
+            string estimate = row.Earbuds == null ? timeText : string.Join(", ", new[] {
+                leftTimeText == null ? null : "Left: " + leftTimeText,
+                rightTimeText == null ? null : "Right: " + rightTimeText
+            }.Where(text => text != null));
+            AccessibleDescription = isKreo
+                ? (estimate == null ? "" : estimate + ", ") + "DPI " + dpiText + ", polling " + pollingText
+                : estimate;
         }
 
         internal void RestorePointerHover()
@@ -1408,7 +1612,7 @@ internal sealed class BatteryPanel : Form
 
         private Rectangle ChargingBoltBounds
         {
-            get { return new Rectangle(Width - Px(27), Px(9), Px(13), Px(14)); }
+            get { return new Rectangle(Width - Px(26), Px(10), Px(11), Px(12)); }
         }
 
         private void PaintChargingBolt(Graphics graphics)
@@ -1516,7 +1720,7 @@ internal sealed class BatteryPanel : Form
                     dock.Height = area.Height;
                     if (isKreo)
                     {
-                        int timeWidth = Math.Min(dock.Width,
+                        int timeWidth = timeText == null ? 0 : Math.Min(dock.Width,
                             TextRenderer.MeasureText(graphics, timeText, detailFont, measureBounds, measureFlags).Width + Px(8));
                         var timeArea = new Rectangle(dock.Right - timeWidth, dock.Top, timeWidth, dock.Height);
                         PaintDockSpecs(graphics, Rectangle.FromLTRB(dock.Left, dock.Top, timeArea.Left - Px(5), dock.Bottom));
@@ -1541,7 +1745,7 @@ internal sealed class BatteryPanel : Form
         private void PaintTime(Graphics graphics, Rectangle bounds, string time, bool charging, float delay,
             bool rightAligned = false)
         {
-            if (bounds.Width <= 0) return;
+            if (bounds.Width <= 0 || string.IsNullOrEmpty(time)) return;
             var saved = graphics.Save();
             try
             {

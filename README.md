@@ -35,6 +35,14 @@ Select **?** in the battery panel to see the wheel shortcuts. Press **Esc** to c
 
 BatEye requests the native Windows indicators for volume and brightness. Brightness requires a display that exposes Windows brightness controls. The Audio output footer shows the current Windows playback device while you browse.
 
+## FPS overlay
+
+Click the speedometer in the panel or press **Ctrl + Shift + F** to toggle the FPS counter. It follows the active display and sits in the upper-left corner without taking focus or intercepting clicks. Use borderless or windowed mode for games. True exclusive fullscreen can cover Windows overlays.
+
+On the Windows desktop the counter measures desktop updates. In a game or app it measures the foreground process’s frame presentations, including frames submitted between display refreshes. The counter shows `0 FPS` when a reading is unavailable or the foreground process changes.
+
+Keep [Intel PresentMon Console 2.6.1](https://github.com/GameTechDev/PresentMon/releases/tag/v2.6.1) beside `BatEye.exe` as `PresentMon-2.6.1-x64.exe` or `PresentMon.exe`. Windows requests FPS helper permission once at startup. FPS toggles never request permission again during that session. Turning off FPS stops PresentMon and leaves the helper idle until you turn it back on. Exiting BatEye closes the helper. Declining the prompt leaves desktop measurements available.
+
 ## Supported devices
 
 | Device | What BatEye shows |
@@ -42,6 +50,7 @@ BatEye requests the native Windows indicators for volume and brightness. Brightn
 | Laptop battery | The battery percentage reported by Windows |
 | Bluetooth peripherals | Battery percentages that Windows exposes for connected devices, or that paired, connected Bluetooth LE devices report through the standard Battery Service |
 | Kreo Chimera V2 | Battery level over the 2.4 GHz USB receiver (`3554:F512`). Hover over the card for the active DPI and polling rate |
+| Aula F75 | Battery level and charging status read directly from the 2.4 GHz USB receiver (`3554:FA09`) |
 | OnePlus Nord Buds 3r | Separate left and right levels when the earbuds report them, with the Windows battery level shown until the first individual reading |
 | Kreo Surge Ultra | Battery level in USB and Bluetooth modes. Keep Windows Bluetooth enabled in both modes so BatEye can read the controller’s companion connection |
 
@@ -50,6 +59,8 @@ The Chimera V2 reports voltage. BatEye uses the model’s calibration to convert
 ## Battery colors and alerts
 
 Each device percentage is colored by its own level, including separate left and right earbud readings. The tray capsule uses the lowest current level.
+
+Hover over the tray capsule to see the single lowest battery percentage and the device reporting it. A cached minimum is marked “last known.”
 
 | Battery level | Color |
 | --- | --- |
@@ -63,7 +74,9 @@ A current reading below 30% also adds a red button to the Windows taskbar. Click
 
 BatEye scans every 60 seconds while it’s running and checks newly connected supported devices sooner. If a device temporarily misses a read, its card keeps the last known value and animates the bar while waiting for a fresh reading. Last known values are excluded from alerts. A dash means a level has yet to be reported.
 
-Hover over a device card to see its estimated time remaining. Discharge estimates marked `~` use a starting assumption until BatEye sees enough battery level changes. A glowing bolt in the card color indicates charging. The card reveals the estimated time to full once BatEye has measured the charging rate. Each earbud learns its own rates, and hovering over the earbuds card shows both times. BatEye keeps learned rates while the tray app is running.
+Hover over a device card to see its estimated time remaining. A glowing bolt in the card color indicates charging. Estimates marked `~` use a starting assumption, and BatEye replaces them once it has measured the charge or discharge rate. Each earbud learns its own rates, and hovering over the earbuds card shows both times. BatEye keeps learned rates while the tray app is running.
+
+When a battery reading is missed, the card keeps showing the previous time estimate. The estimate area stays blank until the first estimate is available.
 
 ## Project structure
 

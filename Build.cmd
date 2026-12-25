@@ -7,7 +7,7 @@ set "runtimeFacade=%windir%\Microsoft.NET\assembly\GAC_MSIL\System.Runtime\v4.0_
 set "output=bin\BatEye.exe"
 if /i "%~1"=="--preview" set "output=bin\BatEye.Preview.exe"
 if not exist "bin" mkdir "bin"
-"%framework%\csc.exe" /nologo /optimize+ /target:winexe /out:"%output%" /win32manifest:BatEye.manifest /win32icon:BatEye.ico /r:"%runtimeFacade%" /r:"%framework%\System.Runtime.InteropServices.WindowsRuntime.dll" /r:System.Management.dll /r:"%metadata%\Windows.Foundation.winmd" /r:"%metadata%\Windows.Devices.winmd" /r:"%metadata%\Windows.Storage.winmd" Program.cs Devices.cs BatteryEstimates.cs SurgeUltra.cs SurgeBatteryLink.cs NordBudsBattery.cs VolumeShortcut.cs AudioOutputs.cs AudioOutputPanel.cs SystemBrightness.cs ShortcutsPopover.cs
+"%framework%\csc.exe" /nologo /optimize+ /target:winexe /out:"%output%" /win32manifest:BatEye.manifest /win32icon:BatEye.ico /r:"%runtimeFacade%" /r:"%framework%\System.Runtime.InteropServices.WindowsRuntime.dll" /r:System.Management.dll /r:"%metadata%\Windows.Foundation.winmd" /r:"%metadata%\Windows.Devices.winmd" /r:"%metadata%\Windows.Storage.winmd" Program.cs Devices.cs BatteryEstimates.cs SurgeUltra.cs SurgeBatteryLink.cs NordBudsBattery.cs VolumeShortcut.cs AudioOutputs.cs AudioOutputPanel.cs SystemBrightness.cs ShortcutsPopover.cs FpsOverlay.cs ElevatedFrameTrace.cs DesktopFrameRate.cs
 set "buildResult=%errorlevel%"
 popd
 exit /b %buildResult%

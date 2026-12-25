@@ -68,9 +68,13 @@ internal sealed class DeviceReader
 {
     internal const string AepConnected = "System.Devices.Aep.IsConnected";
     internal const string KreoInterface = "HID#VID_3554&PID_F512&MI_01&Col05#";
+    internal const string AulaInterface = "HID#VID_3554&PID_FA09&MI_01&Col01#";
     internal const string SurgeInterface = "HID#VID_413D&PID_2131&MI_01#";
     internal static readonly Guid HidInterfaceClass = new Guid("4d1e55b2-f16f-11cf-88cb-001111000030");
     internal const string KreoId = "kreo";
+    private const string AulaId = "aula-f75";
+    private const string AulaName = "Aula F75";
+    private const string DongleConnection = "2.4 GHz dongle";
     // Chimera V2 desktop software's BatteryParam table for receiver 3554:F512.
     // Each successive voltage marks another five percentage points.
     private static readonly int[] KreoVoltageThresholds = {
@@ -91,7 +95,9 @@ internal sealed class DeviceReader
         var result = new Connections { HidPaths = Native.HidPaths() };
         bool surgeUsb = result.HidPaths != null && result.HidPaths.Count(path => HasInterface(path, SurgeInterface)) == 1;
         if (result.HidPaths != null && result.HidPaths.Any(path => HasInterface(path, KreoInterface)))
-            result.Rows[KreoId] = Make(KreoId, "Kreo Chimera V2", "2.4 GHz dongle", null, "");
+            result.Rows[KreoId] = Make(KreoId, "Kreo Chimera V2", DongleConnection, null, "");
+        if (result.HidPaths != null && result.HidPaths.Any(path => HasInterface(path, AulaInterface)))
+            result.Rows[AulaId] = Make(AulaId, AulaName, DongleConnection, null, "");
 
         result.Classic = await classicTask.ConfigureAwait(false);
         foreach (var device in result.Classic ?? new DeviceInformation[0])
@@ -130,6 +136,7 @@ internal sealed class DeviceReader
         var connections = await Discover().ConfigureAwait(false);
         var rows = connections.Rows;
         var mouseTask = Task.Run(() => ReadKreo(connections.HidPaths));
+        var keyboardTask = Task.Run(() => ReadAula(connections.HidPaths));
         var nordBuds = rows.Values.FirstOrDefault(row => row.Connection == "Bluetooth" &&
             string.Equals(row.Name, NordBudsBattery.DeviceName, StringComparison.OrdinalIgnoreCase));
         string earbudStatus = null;
@@ -205,6 +212,8 @@ internal sealed class DeviceReader
 
         Reading mouse = await mouseTask.ConfigureAwait(false);
         if (mouse != null) rows[mouse.Id] = mouse;
+        Reading keyboard = await keyboardTask.ConfigureAwait(false);
+        if (keyboard != null) rows[keyboard.Id] = keyboard;
         if (budTask != null)
         {
             var row = rows[nordBuds.Id];
@@ -294,6 +303,7 @@ internal sealed class DeviceReader
         }
         catch (UnauthorizedAccessException) { return null; }
         catch (TimeoutException) { return null; }
+        catch (FileNotFoundException) { return null; }
         catch (Exception error)
         {
             if (error is COMException || error is OperationCanceledException || error.HResult == unchecked((int)0x80070490))
@@ -351,7 +361,7 @@ internal sealed class DeviceReader
     private Reading ReadKreo(string[] interfaces)
     {
         const string name = "Kreo Chimera V2";
-        const string connection = "2.4 GHz dongle";
+        const string connection = DongleConnection;
         if (interfaces == null)
             return previous.ContainsKey(KreoId) ? LastKnown(KreoId, name, connection, "Receiver unavailable") : null;
         var paths = interfaces.Where(path =>
@@ -380,6 +390,34 @@ internal sealed class DeviceReader
             catch (OperationCanceledException) { }
         }
         return LastKnown(KreoId, name, connection, status);
+    }
+
+    private Reading ReadAula(string[] interfaces)
+    {
+        if (interfaces == null)
+            return previous.ContainsKey(AulaId)
+                ? LastKnown(AulaId, AulaName, DongleConnection, "Receiver unavailable") : null;
+        var paths = interfaces.Where(path => HasInterface(path, AulaInterface)).ToArray();
+        if (paths.Length == 0) return null;
+
+        string status = "Keyboard asleep or out of range";
+        foreach (string path in paths)
+        {
+            try
+            {
+                var reply = Native.AulaBattery(path);
+                if (reply == null) continue;
+                var row = Make(AulaId, AulaName, DongleConnection, reply[5], "Receiver reading");
+                row.Charging = (reply[6] & 0x10) != 0;
+                return row;
+            }
+            catch (Win32Exception error)
+            {
+                status = error.NativeErrorCode == 5 ? "Receiver access denied" : "Receiver unavailable";
+            }
+            catch (IOException) { status = "Receiver unavailable"; }
+        }
+        return LastKnown(AulaId, AulaName, DongleConnection, status);
     }
 
     internal static Tuple<int, int> ReadKreoDpi()
@@ -597,6 +635,20 @@ internal sealed class DeviceReader
 
         private static readonly object KreoReceiverLock = new object();
 
+        internal static byte[] AulaBattery(string path)
+        {
+            // The F75's battery status request is a 20-byte HID output report.
+            const byte reportId = 0x13, getStatus = 0x4A;
+            var request = new byte[20];
+            request[0] = reportId;
+            request[1] = getStatus;
+            request[19] = reportId + getStatus;
+            return ReadHidReceiver(path, request.Length, stream => ExchangeReport(stream, request, reply =>
+                reply[0] == reportId && reply[1] == getStatus && reply[2] == 1 &&
+                reply[4] == 2 && reply[5] <= 100 &&
+                (reply.Take(19).Sum(value => (int)value) & 255) == reply[19]));
+        }
+
         internal static byte[] KreoBattery(string path)
         {
             return ReadKreoReceiver(path, stream =>
@@ -650,6 +702,11 @@ internal sealed class DeviceReader
         private static T ReadKreoReceiver<T>(string path, Func<FileStream, T> read) where T : class
         {
             lock (KreoReceiverLock)
+                return ReadHidReceiver(path, 17, read);
+        }
+
+        private static T ReadHidReceiver<T>(string path, int reportLength, Func<FileStream, T> read) where T : class
+        {
             using (var handle = CreateFile(path, 0xC0000000, 3, IntPtr.Zero, 3, 0x40000000, IntPtr.Zero))
             {
                 if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
@@ -659,7 +716,7 @@ internal sealed class DeviceReader
                 try
                 {
                     if (HidP_GetCaps(data, caps) != 0x00110000 || caps[1] != 0xFF02 || caps[0] != 2
-                        || caps[2] != 17 || caps[3] != 17) return null;
+                        || caps[2] != reportLength || caps[3] != reportLength) return null;
                 }
                 finally { HidD_FreePreparsedData(data); }
                 HidD_FlushQueue(handle);
@@ -679,6 +736,13 @@ internal sealed class DeviceReader
             if (command == 1)
                 Array.Copy(Guid.NewGuid().ToByteArray(), 0, request, 6, 4);
             request[16] = (byte)(0x55 - request.Sum(value => (int)value));
+            return ExchangeReport(stream, request, reply => reply[0] == 8 && reply[1] == command
+                && (reply.Sum(value => (int)value) & 255) == 0x55
+                && (matches == null || matches(reply)));
+        }
+
+        private static byte[] ExchangeReport(FileStream stream, byte[] request, Func<byte[], bool> matches)
+        {
             using (var timeout = new CancellationTokenSource(1500))
             {
                 try
@@ -686,11 +750,9 @@ internal sealed class DeviceReader
                     stream.WriteAsync(request, 0, request.Length, timeout.Token).GetAwaiter().GetResult();
                     for (int attempt = 0; attempt < 8; attempt++)
                     {
-                        var reply = new byte[17];
+                        var reply = new byte[request.Length];
                         int length = stream.ReadAsync(reply, 0, reply.Length, timeout.Token).GetAwaiter().GetResult();
-                        if (length == 17 && reply[0] == 8 && reply[1] == command
-                            && (reply.Sum(value => (int)value) & 255) == 0x55
-                            && (matches == null || matches(reply))) return reply;
+                        if (length == reply.Length && matches(reply)) return reply;
                     }
                 }
                 catch (OperationCanceledException) { }
